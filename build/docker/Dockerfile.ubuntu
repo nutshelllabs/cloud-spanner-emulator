@@ -72,12 +72,12 @@ ARG GCC_MEMORY_COPTS=""
 # GoogleSQL can take 3h+ to build, so caching it saves time when fixing
 # build issues.
 WORKDIR /src
-COPY build/bazel/BUILD build/bazel/farmhash.BUILD build/bazel/googlesql.patch build/bazel/grpc.patch build/bazel/tcmalloc.patch build/bazel/
-COPY MODULE.bazel MODULE.bazel.lock* .bazelversion .bazelrc BUILD.bazel \
-    requirements.txt go.mod go.sum ./
-RUN bazel build -c opt ${BAZEL_JOBS} ${GCC_MEMORY_COPTS} \
-    @com_google_googlesql//googlesql/public:value \
-    @com_google_googlesql//googlesql/public:analyzer
+# COPY build/bazel/BUILD build/bazel/farmhash.BUILD build/bazel/googlesql.patch build/bazel/grpc.patch build/bazel/tcmalloc.patch build/bazel/
+# COPY MODULE.bazel MODULE.bazel.lock* .bazelversion .bazelrc BUILD.bazel \
+#     requirements.txt go.mod go.sum ./
+# RUN bazel build -c opt ${BAZEL_JOBS} ${GCC_MEMORY_COPTS} \
+#     @com_google_googlesql//googlesql/public:value \
+#     @com_google_googlesql//googlesql/public:analyzer
 
 # Copy over the emulator code base into the container.
 COPY . .
@@ -89,9 +89,12 @@ RUN find third_party/spanner_pg -name "nodes.h" -exec sed -i 's/enum NodeTag : i
 # Since we are only copying the binaries to the release image, we don't need to
 # build the rest of the targets.
 ENV EXTRA_BAZEL_ARGS="--tool_java_runtime_version=local_jdk"
-RUN bazel build -c opt ${BAZEL_JOBS} ${GCC_MEMORY_COPTS} \
+RUN --mount=type=cache,id=bazel-amd64,target=/root/.cache/bazel        \
+    bazel build -c opt ${BAZEL_JOBS} ${GCC_MEMORY_COPTS} \
     //binaries:emulator_main \
-    //binaries:gateway_main
+    //binaries:gateway_main && \
+    mkdir out && cp bazel-bin/binaries/emulator_main out/emulator_main      && \
+    cp bazel-bin/binaries/gateway_main_/gateway_main out/gateway_main
 
 # Generate licenses file.
 RUN for file in $(find -L bazel-src/external                               \
@@ -120,8 +123,8 @@ RUN MULTIARCH=$(dpkg-architecture -qDEB_HOST_MULTIARCH) && \
 FROM gcr.io/distroless/base-nossl-debian13
 
 # Copy binaries.
-COPY --from=build /src/bazel-bin/binaries/emulator_main .
-COPY --from=build /src/bazel-bin/binaries/gateway_main_/gateway_main .
+COPY --from=build /src/out/emulator_main .
+COPY --from=build /src/out/gateway_main .
 
 # Copy C++ runtime libraries (libstdc++ and libgcc_s) omitted in base-nossl.
 COPY --from=build /tmp/runtime-libs/ /usr/lib/
