@@ -80,7 +80,7 @@ RUN wget -O /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases
 # Optional build args for memory-constrained Docker hosts (e.g. Docker Desktop):
 #   --build-arg BAZEL_JOBS="--jobs=4"
 #   --build-arg GCC_MEMORY_COPTS="--cxxopt=--param=ggc-min-expand=30 --cxxopt=--param=ggc-min-heapsize=32768"
-ARG BAZEL_JOBS=""
+ARG BAZEL_JOBS="--jobs=8"
 ARG GCC_MEMORY_COPTS=""
 
 # Build GoogleSQL to cache it for reuse in subsequent Docker builds.
