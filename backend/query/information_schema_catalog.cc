@@ -1130,6 +1130,10 @@ void InformationSchemaCatalog::FillColumnsTable() {
   for (const Table* table : default_schema_->tables()) {
     int pos = 1;
     for (const Column* column : table->columns()) {
+      // Columns injected for expression index keys belong to their index.
+      if (column->is_expression_index_injected_column()) {
+        continue;
+      }
       if (dialect_ == DatabaseDialect::POSTGRESQL) {
         specific_kvs[kColumnDefault] =
             column->has_default_value() && !column->is_identity_column()
@@ -1420,7 +1424,8 @@ void InformationSchemaCatalog::FillColumnColumnUsageTable() {
     const auto& [table_schema_part, table_name_part] =
         GetSchemaAndNameForInformationSchema(table->Name());
     for (const Column* column : table->columns()) {
-      if (column->is_generated()) {
+      if (column->is_generated() &&
+          !column->is_expression_index_injected_column()) {
         for (const Column* used_column : column->dependent_columns()) {
           rows.push_back({
               // table_catalog

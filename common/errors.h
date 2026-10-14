@@ -224,6 +224,12 @@ absl::Status AddingNotNullColumn(absl::string_view table_name,
 absl::Status InvalidDropColumnWithDependency(absl::string_view column_name,
                                              absl::string_view table_name,
                                              absl::string_view index_name);
+absl::Status CannotAlterExpressionIndexColumn(absl::string_view table_name,
+                                             absl::string_view column_name,
+                                             absl::string_view index_name);
+absl::Status AlterColumnUsedByIndexExpression(absl::string_view column_name,
+                                              absl::string_view table_name,
+                                              absl::string_view index_name);
 absl::Status CannotChangeKeyColumn(absl::string_view column_name,
                                    absl::string_view reason);
 absl::Status CannotChangeKeyColumnWithChildTables(

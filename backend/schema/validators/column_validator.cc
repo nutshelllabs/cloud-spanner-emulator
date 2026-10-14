@@ -432,6 +432,12 @@ absl::Status ColumnValidator::ValidateUpdate(const Column* column,
     for (const Column* generated_column : owner_columns) {
       if (generated_column->is_generated()) {
         for (const Column* dep : generated_column->dependent_columns()) {
+          if (column == dep &&
+              generated_column->is_expression_index_injected_column()) {
+            return error::AlterColumnUsedByIndexExpression(
+                column->Name(), owner_name,
+                generated_column->GetExpressionIndexSourceName().value());
+          }
           if (column == dep) {
             return error::
                 CannotAlterColumnDataTypeWithDependentStoredGeneratedColumn(

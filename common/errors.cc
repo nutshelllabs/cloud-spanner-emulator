@@ -1006,6 +1006,26 @@ absl::Status InvalidDropColumnWithDependency(absl::string_view column_name,
                                        column_name, table_name, index_name));
 }
 
+absl::Status CannotAlterExpressionIndexColumn(absl::string_view table_name,
+                                             absl::string_view column_name,
+                                             absl::string_view index_name) {
+  return absl::Status(
+      absl::StatusCode::kFailedPrecondition,
+      absl::Substitute("Cannot drop or alter column $0 of table $1: it holds "
+                       "a key expression of index $2. Drop the index instead.",
+                       column_name, table_name, index_name));
+}
+
+absl::Status AlterColumnUsedByIndexExpression(absl::string_view column_name,
+                                              absl::string_view table_name,
+                                              absl::string_view index_name) {
+  return absl::Status(
+      absl::StatusCode::kFailedPrecondition,
+      absl::Substitute("Cannot change the type of column $0 in table $1 "
+                       "because it is used by a key expression of index $2.",
+                       column_name, table_name, index_name));
+}
+
 absl::Status CannotChangeKeyColumn(absl::string_view column_name,
                                    absl::string_view reason) {
   return absl::Status(
