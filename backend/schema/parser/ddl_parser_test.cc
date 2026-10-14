@@ -8786,7 +8786,7 @@ TEST(ExpressionIndex, CanParseExpressionKeysWithColumnKeysAndStoring) {
           R"sql(
             CREATE NULL_FILTERED INDEX ProductsByTracking
                 ON Products(ScopeId, Type, JSON_VALUE(ProtoData, '$.7.10'),
-                            LOWER(Name), ((Price + Tax) * 2))
+                            LOWER(Name) DESC, ((Price + Tax) * 2) ASC)
                 STORING (SemanticVersion)
           )sql"),
       IsOkAndHolds(test::EqualsProto(
@@ -8803,6 +8803,7 @@ TEST(ExpressionIndex, CanParseExpressionKeysWithColumnKeysAndStoring) {
               key {
                 key_name: "LOWER(Name)"
                 expression_index { expression: "LOWER(Name)" }
+                order: DESC
               }
               key {
                 key_name: "((Price + Tax) * 2)"
@@ -8852,18 +8853,39 @@ TEST(ExpressionIndex, CannotParseUnbalancedExpressionKey) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
-// Expression keys take no sort order, and an unparenthesized operator
-// expression is not a key.
-TEST(ExpressionIndex, CannotParseSortOrderOrBareOperatorOnExpressionKey) {
-  for (const char* ddl : {
-           "CREATE INDEX Idx ON Products(LOWER(Name) DESC)",
-           "CREATE INDEX Idx ON Products((LOWER(Name)) DESC)",
-           "CREATE INDEX Idx ON Products((Price + Tax) * 2)",
-       }) {
-    SCOPED_TRACE(ddl);
-    EXPECT_THAT(ParseDDLStatement(ddl),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-  }
+TEST(ExpressionIndex, CanParseSortOrderOnExpressionKeys) {
+  EXPECT_THAT(
+      ParseDDLStatement(
+          "CREATE INDEX Idx ON Products(LOWER(Name) DESC, (Price + 1) DESC, "
+          "UPPER(Name) ASC, Id)"),
+      IsOkAndHolds(test::EqualsProto(
+          R"pb(
+            create_index {
+              index_name: "Idx"
+              index_base_name: "Products"
+              key {
+                key_name: "LOWER(Name)"
+                expression_index { expression: "LOWER(Name)" }
+                order: DESC
+              }
+              key {
+                key_name: "(Price + 1)"
+                expression_index { expression: "(Price + 1)" }
+                order: DESC
+              }
+              key {
+                key_name: "UPPER(Name)"
+                expression_index { expression: "UPPER(Name)" }
+              }
+              key { key_name: "Id" }
+            }
+          )pb")));
+}
+
+// An unparenthesized operator expression is not a key.
+TEST(ExpressionIndex, CannotParseBareOperatorExpressionKey) {
+  EXPECT_THAT(ParseDDLStatement("CREATE INDEX Idx ON Products((Price + Tax) * 2)"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(ParseCreateQueue, CanParseCreateQueue) {

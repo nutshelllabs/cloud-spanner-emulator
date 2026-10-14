@@ -282,7 +282,7 @@ class SchemaUpdaterImpl {
       std::vector<googlesql::SimpleTable::NameAndType>* name_and_types);
 
   absl::Status AddGeneratedColumnsForExpressionIndex(
-      const std::string& index_base_name,
+      absl::string_view index_name, const std::string& index_base_name,
       const std::vector<ddl::KeyPartClause>& index_pk,
       const database_api::DatabaseDialect& dialect, const Table* indexed_table);
 
@@ -775,6 +775,11 @@ class SchemaUpdaterImpl {
 
   // Unique column ID generator for the database. Not owned.
   ColumnIDGenerator* const column_id_generator_;
+
+  // Hidden columns injected for the expression keys of the index being
+  // created, by name. They are new nodes of the statement being applied, so
+  // the indexed table in `latest_schema_` does not have them yet.
+  absl::flat_hash_map<std::string, const Column*> injected_index_columns_;
 
   // Database's storage. For doing data-dependent validations and index
   // backfills.
@@ -1838,7 +1843,7 @@ std::string CreateExpressionIndexInjectedColumnName(
 }
 
 absl::Status SchemaUpdaterImpl::AddGeneratedColumnsForExpressionIndex(
-    const std::string& index_base_name,
+    absl::string_view index_name, const std::string& index_base_name,
     const std::vector<ddl::KeyPartClause>& index_pk,
     const database_api::DatabaseDialect& dialect, const Table* indexed_table) {
   if (indexed_table == nullptr) {
@@ -1886,11 +1891,26 @@ absl::Status SchemaUpdaterImpl::AddGeneratedColumnsForExpressionIndex(
 
     GOOGLESQL_ASSIGN_OR_RETURN(const googlesql::Type* column_type,
                      GetExpressionIndexColumnType(expression, indexed_table));
+    if (!IsSupportedKeyColumnType(column_type, /*is_vector_index=*/false)) {
+      return error::IndexRefsUnsupportedColumn(index_name,
+                                               ToString(column_type));
+    }
     ddl::ColumnDefinition ddl_column_type =
         GoogleSqlTypeToDDLColumnType(column_type);
     column_def->set_type(ddl_column_type.type());
 
-    GOOGLESQL_RETURN_IF_ERROR(AlterTable(alter_table, dialect));
+    // The column is generated, so no change stream tracks it.
+    GOOGLESQL_ASSIGN_OR_RETURN(
+        const Column* new_column,
+        CreateColumn(*column_def, indexed_table, /*ddl_table=*/nullptr,
+                     dialect));
+    const_cast<Column*>(new_column)->PopulateDependentColumns();
+    GOOGLESQL_RETURN_IF_ERROR(AlterNode<Table>(
+        indexed_table, [new_column](Table::Editor* editor) -> absl::Status {
+          editor->add_column(new_column);
+          return absl::OkStatus();
+        }));
+    injected_index_columns_[new_column->Name()] = new_column;
   }
   return absl::OkStatus();
 }
@@ -3758,6 +3778,12 @@ absl::StatusOr<const Column*> SchemaUpdaterImpl::CreateIndexDataTableColumn(
   const Column* source_column =
       indexed_table->FindColumnCaseSensitive(source_column_name);
   if (source_column == nullptr) {
+    auto injected = injected_index_columns_.find(source_column_name);
+    if (injected != injected_index_columns_.end()) {
+      source_column = injected->second;
+    }
+  }
+  if (source_column == nullptr) {
     return error::IndexRefsNonExistentColumn(
         index_data_table->owner_index()->Name(), source_column_name);
   }
@@ -4055,13 +4081,9 @@ SchemaUpdaterImpl::CreateIndexDataTable(
 
     int num_declared_keys = 0;
     for (const ddl::KeyPartClause& ddl_key_part : index_pk) {
-      if (ddl_key_part.has_expression_index()) {
-        // Expression indexes do not need to have their expression columns in
-        // the index because a hidden generated column has been injected into
-        // the base table for each expression column and the emulator will use
-        // use the base table at query time.
-        continue;
-      }
+      // An expression key part names the hidden generated column that
+      // CreateIndex injected into the indexed table for it, so it is keyed
+      // like any other column.
       ++num_declared_keys;
       data_table_pk.push_back(ddl_key_part);
 
@@ -4258,9 +4280,11 @@ absl::StatusOr<const Index*> SchemaUpdaterImpl::CreateIndex(
       ++k;
     }
   }
+  injected_index_columns_.clear();
   if (k > 0) {
     GOOGLESQL_RETURN_IF_ERROR(AddGeneratedColumnsForExpressionIndex(
-        ddl_index.index_base_name(), index_pk, dialect, indexed_table));
+        ddl_index.index_name(), ddl_index.index_base_name(), index_pk, dialect,
+        indexed_table));
   }
 
   const Index* index =
@@ -5985,6 +6009,11 @@ absl::Status SchemaUpdaterImpl::AlterTable(
       if (column == nullptr) {
         return error::ColumnNotFound(table->Name(), column_name);
       }
+      if (column->is_expression_index_injected_column()) {
+        return error::CannotAlterExpressionIndexColumn(
+            table->Name(), column->Name(),
+            column->GetExpressionIndexSourceName().value());
+      }
       const auto& alter_column = alter_table.alter_column();
       if (alter_column.has_operation()) {
         if (alter_column.operation() ==
@@ -6070,6 +6099,11 @@ absl::Status SchemaUpdaterImpl::AlterTable(
           table->FindColumnCaseSensitive(alter_table.drop_column());
       if (column == nullptr) {
         return error::ColumnNotFound(table->Name(), alter_table.drop_column());
+      }
+      if (column->is_expression_index_injected_column()) {
+        return error::CannotAlterExpressionIndexColumn(
+            table->Name(), column->Name(),
+            column->GetExpressionIndexSourceName().value());
       }
       if (!column->change_streams_explicitly_tracking_column().empty()) {
         std::vector<std::string> change_stream_names_list;
@@ -6892,7 +6926,23 @@ absl::Status SchemaUpdaterImpl::DropIndex(const ddl::DropIndex& drop_index) {
           return absl::OkStatus();
         }));
   }
-  return DropNode(index);
+  // The hidden columns injected for the index's expression keys belong to the
+  // index and go with it.
+  std::vector<const Column*> injected_columns;
+  if (index->is_expression_index()) {
+    for (const KeyColumn* key_column : index->key_columns()) {
+      const Column* source_column = key_column->column()->source_column();
+      if (source_column != nullptr &&
+          source_column->is_expression_index_injected_column()) {
+        injected_columns.push_back(source_column);
+      }
+    }
+  }
+  GOOGLESQL_RETURN_IF_ERROR(DropNode(index));
+  for (const Column* column : injected_columns) {
+    GOOGLESQL_RETURN_IF_ERROR(DropNode(column));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status SchemaUpdaterImpl::DropSearchIndex(

@@ -768,6 +768,7 @@ void VisitIndexKeyNode(const SimpleNode* node,
         std::string expression = absl::StrCat("(", raw_expression, ")");
         key_part->set_key_name(expression);
         key_part->mutable_expression_index()->set_expression(expression);
+        SetSortOrder(index_key_part, key_part, errors);
         break;
       }
       case JJTFUNCTION_EXPRESSION: {
@@ -779,6 +780,7 @@ void VisitIndexKeyNode(const SimpleNode* node,
             ")");
         key_part->set_key_name(expression);
         key_part->mutable_expression_index()->set_expression(expression);
+        SetSortOrder(index_key_part, key_part, errors);
         break;
       }
       default:

@@ -17,14 +17,12 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "googlesql/base/testing/status_matchers.h"
 #include "absl/status/status.h"
-#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -39,18 +37,11 @@ namespace {
 
 using googlesql_base::testing::IsOkAndHolds;
 using googlesql_base::testing::StatusIs;
+using testing::ElementsAre;
+using testing::HasSubstr;
 
-// Upstream 1.5.59 accepts expression keys but leaves them out of the index
-// data table: CreateIndexDataTable skips them, and the schema updater instead
-// adds a hidden generated column _ExpressionIndex_<index>_<k> to the indexed
-// table. Reads through such an index therefore return every row, ordered by the
-// column keys alone, and a UNIQUE index enforces uniqueness over the column
-// keys alone. An earlier build of this fork stored the expression values. The
-// DISABLED_ tests below keep that behaviour's expectations; the enabled ones
-// pin what upstream does now.
-
-// Formats query or read results as one "a|b|c" string per row, so that gMock
-// prints readable values on a mismatch.
+// Formats query results as one "a|b|c" string per row, so that gMock prints
+// readable values on a mismatch.
 template <typename Rows>
 std::vector<std::string> Format(const Rows& rows) {
   if (!rows.ok()) {
@@ -77,9 +68,10 @@ std::vector<std::string> Format(const Rows& rows) {
   return out;
 }
 
-using testing::ElementsAre;
-using testing::HasSubstr;
-
+// Indexes whose keys are SQL expressions over the indexed table's columns.
+// Each expression key is backed by a hidden generated column,
+// _ExpressionIndex_<index>_<k>, that the schema updater adds to the indexed
+// table and drops with the index.
 class ExpressionIndexTest : public DatabaseTest {
  public:
   absl::Status SetUpDatabase() override {
@@ -96,7 +88,7 @@ class ExpressionIndexTest : public DatabaseTest {
              ON Products(ScopeId, Type, JSON_VALUE(ProtoData, '$.7.10'))
              STORING (SemanticVersion))",
         R"(CREATE INDEX ProductsByLowerName
-             ON Products(LOWER(Name), ProductId))",
+             ON Products(LOWER(Name) DESC, ProductId))",
     });
   }
 
@@ -112,151 +104,26 @@ class ExpressionIndexTest : public DatabaseTest {
   }
 };
 
-TEST_F(ExpressionIndexTest, IndexDataOmitsExpressionKeys) {
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Gamma", R"({"7":{"10":"t3"}})", 1));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "alpha", R"({"7":{"10":"t1"}})", 2));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 3, "app", "Beta", R"({"7":{"11":"x"}})", 3));
-  GOOGLESQL_ASSERT_OK(Insert("Products", {"ScopeId", "ProductId", "Type"},
-                             {1, 4, "app"}));
-
-  EXPECT_THAT(Format(ReadAllWithIndex("Products", "ProductsByTracking",
-                                      {"ProductId", "SemanticVersion"})),
-              ElementsAre("1|1", "2|2", "3|3", "4|NULL"));
-  EXPECT_THAT(Format(ReadAllWithIndex("Products", "ProductsByLowerName",
-                                      {"ProductId"})),
-              ElementsAre("1", "2", "3", "4"));
-}
-
-TEST_F(ExpressionIndexTest, ForceIndexQueryReadsTheBaseTable) {
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Gamma", "{}", 1));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "alpha", "{}", 2));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 3, "app", "Beta", "{}", 3));
-
-  EXPECT_THAT(Query(R"(SELECT ProductId
-                       FROM Products@{FORCE_INDEX=ProductsByLowerName}
-                       WHERE LOWER(Name) = 'beta')"),
-              IsOkAndHoldsRows({{3}}));
-}
-
-TEST_F(ExpressionIndexTest, UniqueIndexOnOnlyExpressionKeysAdmitsOneRow) {
-  GOOGLESQL_ASSERT_OK(UpdateSchema({
-      R"(CREATE UNIQUE INDEX ProductsByUniqueLowerName
-           ON Products(LOWER(Name)))",
-  }));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", "{}", 1));
-  EXPECT_THAT(InsertProduct(1, 2, "app", "Beta", "{}", 2),
-              StatusIs(absl::StatusCode::kAlreadyExists));
-}
-
-TEST_F(ExpressionIndexTest, PrintsHiddenColumnsInsteadOfExpressionKeys) {
-  EXPECT_THAT(
-      GetDatabaseDdl(),
-      IsOkAndHolds(ElementsAre(
-          "CREATE TABLE Products (\n"
-          "  ScopeId INT64 NOT NULL,\n"
-          "  ProductId INT64 NOT NULL,\n"
-          "  Type STRING(MAX),\n"
-          "  Name STRING(MAX),\n"
-          "  ProtoData JSON,\n"
-          "  SemanticVersion INT64,\n"
-          "  _ExpressionIndex_ProductsByTracking_0 STRING(MAX) AS "
-          "JSON_VALUE(ProtoData, '$.7.10') HIDDEN,\n"
-          "  _ExpressionIndex_ProductsByLowerName_0 STRING(MAX) AS "
-          "LOWER(Name) HIDDEN,\n"
-          ") PRIMARY KEY(ScopeId, ProductId)",
-          "CREATE INDEX ProductsByLowerName ON Products(ProductId)",
-          "CREATE NULL_FILTERED INDEX ProductsByTracking ON "
-          "Products(ScopeId, Type) STORING (SemanticVersion)")));
-}
-
-// A function-call key is printed as an unparenthesized generated column
-// expression, which the DDL parser rejects.
-TEST_F(ExpressionIndexTest, PrintedFunctionKeyDdlDoesNotReapply) {
-  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
-  GOOGLESQL_ASSERT_OK(ResetDatabase());
-  EXPECT_THAT(SetSchema(ddl),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Expecting '(' but found 'JSON_VALUE'")));
-}
-
-TEST_F(ExpressionIndexTest, InformationSchema) {
-  EXPECT_THAT(
-      Format(Query(R"(SELECT COLUMN_NAME, IFNULL(IS_NULLABLE, '-'), SPANNER_TYPE,
-                             IS_GENERATED, IFNULL(GENERATION_EXPRESSION, '-'),
-                             IFNULL(IS_STORED, '-'), IS_HIDDEN
-                      FROM INFORMATION_SCHEMA.COLUMNS
-                      WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'Products'
-                      ORDER BY ORDINAL_POSITION)")),
-      ElementsAre(
-          "ScopeId|NO|INT64|NEVER|-|-|false",
-          "ProductId|NO|INT64|NEVER|-|-|false",
-          "Type|YES|STRING(MAX)|NEVER|-|-|false",
-          "Name|YES|STRING(MAX)|NEVER|-|-|false",
-          "ProtoData|YES|JSON|NEVER|-|-|false",
-          "SemanticVersion|YES|INT64|NEVER|-|-|false",
-          // The printer assumes a parenthesized expression and drops the
-          // last character of these unparenthesized ones.
-          "_ExpressionIndex_ProductsByTracking_0|YES|STRING(MAX)|ALWAYS|"
-          "JSON_VALUE(ProtoData, '$.7.10'|NO|true",
-          "_ExpressionIndex_ProductsByLowerName_0|YES|STRING(MAX)|ALWAYS|"
-          "LOWER(Name|NO|true"));
-  EXPECT_THAT(
-      Format(Query(R"(SELECT INDEX_NAME, COLUMN_NAME,
-                             IFNULL(CAST(ORDINAL_POSITION AS STRING), '-'),
-                             IFNULL(COLUMN_ORDERING, '-'),
-                             IFNULL(IS_NULLABLE, '-'), SPANNER_TYPE
-                      FROM INFORMATION_SCHEMA.INDEX_COLUMNS
-                      WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'Products'
-                      ORDER BY INDEX_NAME, COLUMN_NAME)")),
-      ElementsAre("PRIMARY_KEY|ProductId|2|ASC|NO|INT64",
-                  "PRIMARY_KEY|ScopeId|1|ASC|NO|INT64",
-                  "ProductsByLowerName|ProductId|1|ASC|NO|INT64",
-                  "ProductsByTracking|ScopeId|1|ASC|NO|INT64",
-                  "ProductsByTracking|SemanticVersion|-|-|YES|INT64",
-                  "ProductsByTracking|Type|2|ASC|NO|STRING(MAX)"));
-  EXPECT_THAT(
-      Format(Query(R"(SELECT INDEX_NAME, INDEX_TYPE, IS_NULL_FILTERED
-                      FROM INFORMATION_SCHEMA.INDEXES
-                      WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'Products'
-                      ORDER BY INDEX_NAME)")),
-      ElementsAre("PRIMARY_KEY|PRIMARY_KEY|false",
-                  "ProductsByLowerName|INDEX|false",
-                  "ProductsByTracking|INDEX|true"));
-
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t1"}})", 1));
-  EXPECT_THAT(Format(Query("SELECT * FROM Products")),
-              ElementsAre("1|1|app|Alpha|{\"7\":{\"10\":\"t1\"}}|1"));
-  EXPECT_THAT(Format(Query(R"(SELECT _ExpressionIndex_ProductsByTracking_0,
-                                     _ExpressionIndex_ProductsByLowerName_0
-                              FROM Products)")),
-              ElementsAre("t1|alpha"));
-}
-
-TEST_F(ExpressionIndexTest, DropIndexLeavesHiddenColumnBehind) {
-  GOOGLESQL_ASSERT_OK(UpdateSchema({"DROP INDEX ProductsByLowerName"}));
-  EXPECT_THAT(GetDatabaseDdl(),
-              IsOkAndHolds(testing::Contains(
-                  HasSubstr("_ExpressionIndex_ProductsByLowerName_0"))));
-  EXPECT_THAT(UpdateSchema({R"(CREATE INDEX ProductsByLowerName
-                                 ON Products(LOWER(Name), ProductId))"}),
-              StatusIs(absl::StatusCode::kFailedPrecondition,
-                       HasSubstr("Duplicate column name")));
-}
-
-TEST_F(ExpressionIndexTest, DISABLED_OrdersEntriesByExpressionValue) {
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Gamma", R"({"7":{"10":"t3"}})", 1));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "alpha", R"({"7":{"10":"t1"}})", 2));
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 3, "app", "Beta", R"({"7":{"10":"t2"}})", 3));
+TEST_F(ExpressionIndexTest, OrdersEntriesByExpressionValue) {
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t3"}})", 1));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "beta", R"({"7":{"10":"t1"}})", 2));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 3, "app", "Gamma", R"({"7":{"10":"t2"}})", 3));
 
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByTracking",
                                {"ProductId", "SemanticVersion"}),
               IsOkAndHoldsRows({{2, 2}, {3, 3}, {1, 1}}));
+
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByLowerName",
                                {"ProductId"}),
-              IsOkAndHoldsRows({{2}, {3}, {1}}));
+              IsOkAndHoldsRows({{3}, {2}, {1}}));
+
+  EXPECT_THAT(Query(R"(SELECT ProductId
+                       FROM Products@{FORCE_INDEX=ProductsByLowerName}
+                       WHERE LOWER(Name) = 'beta')"),
+              IsOkAndHoldsRows({{2}}));
 }
 
-TEST_F(ExpressionIndexTest, DISABLED_NullFilteredIndexSkipsNullExpressionValues) {
+TEST_F(ExpressionIndexTest, NullFilteredIndexSkipsNullExpressionValues) {
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t1"}})", 1));
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "Beta", R"({"7":{"11":"x"}})", 2));
   GOOGLESQL_ASSERT_OK(Insert("Products", {"ScopeId", "ProductId", "Type", "Name"},
@@ -265,27 +132,31 @@ TEST_F(ExpressionIndexTest, DISABLED_NullFilteredIndexSkipsNullExpressionValues)
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByTracking",
                                {"ProductId"}),
               IsOkAndHoldsRows({{1}}));
+  // Rows with a NULL expression value stay readable through the other index.
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByLowerName",
                                {"ProductId"}),
-              IsOkAndHoldsRows({{1}, {2}, {3}}));
+              IsOkAndHoldsRows({{3}, {2}, {1}}));
 }
 
-TEST_F(ExpressionIndexTest, DISABLED_UpdatesAndDeletesMaintainEntries) {
+TEST_F(ExpressionIndexTest, UpdatesAndDeletesMaintainEntries) {
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t1"}})", 1));
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "Beta", R"({"7":{"10":"t2"}})", 2));
 
+  // Moving the expression value moves the entry.
   GOOGLESQL_ASSERT_OK(Update("Products", {"ScopeId", "ProductId", "ProtoData"},
                              {1, 1, Json(R"({"7":{"10":"t9"}})")}));
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByTracking",
                                {"ProductId"}),
               IsOkAndHoldsRows({{2}, {1}}));
 
+  // Updating an unrelated column keeps the entry in place.
   GOOGLESQL_ASSERT_OK(Update("Products", {"ScopeId", "ProductId", "SemanticVersion"},
                              {1, 2, 7}));
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByTracking",
                                {"ProductId", "SemanticVersion"}),
               IsOkAndHoldsRows({{2, 7}, {1, 1}}));
 
+  // Nulling the expression value removes the entry from the filtered index.
   GOOGLESQL_ASSERT_OK(Update("Products", {"ScopeId", "ProductId", "ProtoData"},
                              {1, 2, Json("{}")}));
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByTracking",
@@ -301,7 +172,7 @@ TEST_F(ExpressionIndexTest, DISABLED_UpdatesAndDeletesMaintainEntries) {
               IsOkAndHoldsRows({{2}}));
 }
 
-TEST_F(ExpressionIndexTest, DISABLED_DmlMaintainsEntries) {
+TEST_F(ExpressionIndexTest, DmlMaintainsEntries) {
   GOOGLESQL_ASSERT_OK(CommitDml({SqlStatement(
       R"(INSERT INTO Products (ScopeId, ProductId, Type, Name, ProtoData)
          VALUES (1, 1, 'app', 'Alpha', JSON '{"7":{"10":"t1"}}'),
@@ -318,7 +189,7 @@ TEST_F(ExpressionIndexTest, DISABLED_DmlMaintainsEntries) {
               IsOkAndHoldsRows({{1}, {2}}));
 }
 
-TEST_F(ExpressionIndexTest, DISABLED_BackfillsExistingRows) {
+TEST_F(ExpressionIndexTest, BackfillsExistingRows) {
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t2"}})", 1));
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "Beta", R"({"7":{"10":"t1"}})", 2));
   GOOGLESQL_ASSERT_OK(InsertProduct(2, 3, "app", "alpha", R"({"7":{"10":"t1"}})", 3));
@@ -330,13 +201,8 @@ TEST_F(ExpressionIndexTest, DISABLED_BackfillsExistingRows) {
   EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByTrackingOnly",
                                {"ProductId"}),
               IsOkAndHoldsRows({{2}, {3}, {1}}));
-}
 
-TEST_F(ExpressionIndexTest,
-       DISABLED_UniqueIndexEnforcesUniquenessOfExpressionValue) {
-  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", "{}", 1));
-  GOOGLESQL_ASSERT_OK(InsertProduct(2, 3, "app", "alpha", "{}", 3));
-
+  // Backfill enforces uniqueness over the expression value.
   EXPECT_THAT(UpdateSchema({
                   R"(CREATE UNIQUE INDEX ProductsByUniqueLowerName
                        ON Products(LOWER(Name)))",
@@ -350,15 +216,120 @@ TEST_F(ExpressionIndexTest,
   }));
   EXPECT_THAT(InsertProduct(3, 4, "app", "ALPHA", "{}", 4),
               StatusIs(absl::StatusCode::kAlreadyExists));
-  GOOGLESQL_EXPECT_OK(InsertProduct(3, 5, "app", "Beta", "{}", 5));
+}
+
+TEST_F(ExpressionIndexTest, DdlRoundTrips) {
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
+  EXPECT_THAT(ddl, testing::Contains(
+                       "CREATE NULL_FILTERED INDEX ProductsByTracking ON "
+                       "Products(ScopeId, Type, JSON_VALUE(ProtoData, "
+                       "'$.7.10')) STORING (SemanticVersion)"));
+  EXPECT_THAT(ddl, testing::Contains(
+                       "CREATE INDEX ProductsByLowerName ON "
+                       "Products(LOWER(Name) DESC, ProductId)"));
 }
 
 // Re-creating a database from its printed DDL must reproduce the same schema.
-TEST_F(ExpressionIndexTest, DISABLED_PrintedDdlReappliesToFreshDatabase) {
+TEST_F(ExpressionIndexTest, PrintedDdlReappliesToFreshDatabase) {
   GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
+  EXPECT_THAT(
+      ddl,
+      ElementsAre(
+          "CREATE TABLE Products (\n"
+          "  ScopeId INT64 NOT NULL,\n"
+          "  ProductId INT64 NOT NULL,\n"
+          "  Type STRING(MAX),\n"
+          "  Name STRING(MAX),\n"
+          "  ProtoData JSON,\n"
+          "  SemanticVersion INT64,\n"
+          ") PRIMARY KEY(ScopeId, ProductId)",
+          "CREATE INDEX ProductsByLowerName ON Products(LOWER(Name) DESC, "
+          "ProductId)",
+          "CREATE NULL_FILTERED INDEX ProductsByTracking ON "
+          "Products(ScopeId, Type, JSON_VALUE(ProtoData, '$.7.10')) STORING "
+          "(SemanticVersion)"));
   GOOGLESQL_ASSERT_OK(ResetDatabase());
   GOOGLESQL_ASSERT_OK(SetSchema(ddl));
   EXPECT_THAT(GetDatabaseDdl(), IsOkAndHolds(testing::ElementsAreArray(ddl)));
+}
+
+// The injected columns are not part of the table's own schema; expression
+// keys are listed as index columns under the injected column's name.
+TEST_F(ExpressionIndexTest, InformationSchema) {
+  EXPECT_THAT(
+      Format(Query(R"(SELECT COLUMN_NAME, ORDINAL_POSITION, IS_HIDDEN
+                      FROM INFORMATION_SCHEMA.COLUMNS
+                      WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'Products'
+                      ORDER BY ORDINAL_POSITION)")),
+      ElementsAre("ScopeId|1|false", "ProductId|2|false", "Type|3|false",
+                  "Name|4|false", "ProtoData|5|false",
+                  "SemanticVersion|6|false"));
+  EXPECT_THAT(Format(Query(R"(SELECT COLUMN_NAME
+                              FROM INFORMATION_SCHEMA.COLUMN_COLUMN_USAGE
+                              WHERE TABLE_SCHEMA = '' AND
+                                    TABLE_NAME = 'Products')")),
+              ElementsAre());
+  EXPECT_THAT(
+      Format(Query(R"(SELECT INDEX_NAME, COLUMN_NAME,
+                             IFNULL(CAST(ORDINAL_POSITION AS STRING), '-'),
+                             IFNULL(COLUMN_ORDERING, '-'),
+                             IFNULL(IS_NULLABLE, '-'), SPANNER_TYPE
+                      FROM INFORMATION_SCHEMA.INDEX_COLUMNS
+                      WHERE TABLE_SCHEMA = '' AND TABLE_NAME = 'Products'
+                        AND INDEX_NAME != 'PRIMARY_KEY'
+                      ORDER BY INDEX_NAME, ORDINAL_POSITION, COLUMN_NAME)")),
+      ElementsAre(
+          "ProductsByLowerName|_ExpressionIndex_ProductsByLowerName_0|1|DESC|"
+          "YES|STRING(MAX)",
+          "ProductsByLowerName|ProductId|2|ASC|NO|INT64",
+          "ProductsByTracking|SemanticVersion|-|-|YES|INT64",
+          "ProductsByTracking|ScopeId|1|ASC|NO|INT64",
+          "ProductsByTracking|Type|2|ASC|NO|STRING(MAX)",
+          "ProductsByTracking|_ExpressionIndex_ProductsByTracking_0|3|"
+          "ASC|NO|STRING(MAX)"));
+
+  // The injected columns stay out of SELECT *.
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t1"}})", 1));
+  EXPECT_THAT(Query("SELECT * FROM Products"),
+              IsOkAndHoldsRows({{1, 1, "app", "Alpha",
+                                 Json(R"({"7":{"10":"t1"}})"), 1}}));
+}
+
+// DROP INDEX drops the index's injected columns, so the same CREATE INDEX
+// applies again.
+TEST_F(ExpressionIndexTest, DropIndexDropsInjectedColumns) {
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", "{}", 1));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "beta", "{}", 2));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
+
+  GOOGLESQL_ASSERT_OK(UpdateSchema({"DROP INDEX ProductsByLowerName"}));
+  EXPECT_THAT(Query("SELECT _ExpressionIndex_ProductsByLowerName_0 FROM "
+                    "Products"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  GOOGLESQL_ASSERT_OK(UpdateSchema({R"(CREATE INDEX ProductsByLowerName
+                                         ON Products(LOWER(Name) DESC, ProductId))"}));
+  EXPECT_THAT(GetDatabaseDdl(), IsOkAndHolds(testing::ElementsAreArray(ddl)));
+  EXPECT_THAT(ReadAllWithIndex("Products", "ProductsByLowerName",
+                               {"ProductId"}),
+              IsOkAndHoldsRows({{2}, {1}}));
+}
+
+TEST_F(ExpressionIndexTest, InjectedColumnsBelongToTheirIndex) {
+  EXPECT_THAT(UpdateSchema({"ALTER TABLE Products DROP COLUMN "
+                            "_ExpressionIndex_ProductsByLowerName_0"}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("key expression of index "
+                                 "ProductsByLowerName")));
+  EXPECT_THAT(UpdateSchema({"ALTER TABLE Products ALTER COLUMN "
+                            "_ExpressionIndex_ProductsByLowerName_0 "
+                            "STRING(10)"}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("key expression of index "
+                                 "ProductsByLowerName")));
+  // A column an expression key reads cannot be dropped either.
+  EXPECT_THAT(UpdateSchema({"ALTER TABLE Products DROP COLUMN Name"}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 // An index that looks up products by a tracking id in their JSON data: a
@@ -402,37 +373,15 @@ class TrackingIdIndexTest : public DatabaseTest {
                   {scope_id, product_id, type, Json(proto_data)})
         .status();
   }
-
-  absl::Status InsertProducts() {
-    for (const auto& [scope_id, product_id, type, proto_data] :
-         std::vector<std::tuple<int64_t, int64_t, std::string, std::string>>{
-             {1, 1, kSubmission, R"({"7":{"10":"t2"}})"},
-             {1, 2, kSubmission, R"({"7":{"10":"t1"}})"},
-             {1, 3, kOther, R"({"7":{"10":"t0"}})"},
-             {1, 4, kSubmission, R"({"7":{"11":"x"}})"},
-             {2, 5, kSubmission, R"({"7":{"10":"t1"}})"},
-         }) {
-      absl::Status status =
-          InsertProduct(scope_id, product_id, type, proto_data);
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    return absl::OkStatus();
-  }
 };
 
-TEST_F(TrackingIdIndexTest, IndexHoldsEveryRowInColumnKeyOrder) {
-  GOOGLESQL_ASSERT_OK(InsertProducts());
-  EXPECT_THAT(
-      Format(ReadAllWithIndex("app.product",
-                              "app.tracking_id_index",
-                              {"scope_id", "product_id"})),
-      ElementsAre("1|1", "1|2", "1|4", "1|3", "2|5"));
-}
+TEST_F(TrackingIdIndexTest, IndexesOnlySubmissionsWithTrackingId) {
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, kSubmission, R"({"7":{"10":"t2"}})"));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, kSubmission, R"({"7":{"10":"t1"}})"));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 3, kOther, R"({"7":{"10":"t0"}})"));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 4, kSubmission, R"({"7":{"11":"x"}})"));
+  GOOGLESQL_ASSERT_OK(InsertProduct(2, 5, kSubmission, R"({"7":{"10":"t1"}})"));
 
-TEST_F(TrackingIdIndexTest, DISABLED_IndexesOnlySubmissionsWithTrackingId) {
-  GOOGLESQL_ASSERT_OK(InsertProducts());
   EXPECT_THAT(ReadAllWithIndex("app.product", "app.tracking_id_index",
                                {"scope_id", "product_id"}),
               IsOkAndHoldsRows({{1, 2}, {1, 1}, {2, 5}}));
@@ -445,15 +394,38 @@ TEST_F(TrackingIdIndexTest, DISABLED_IndexesOnlySubmissionsWithTrackingId) {
   EXPECT_THAT(ReadAllWithIndex("app.product", "app.tracking_id_index",
                                {"scope_id", "product_id"}),
               IsOkAndHoldsRows({{1, 3}, {1, 2}, {2, 5}}));
-}
 
-TEST_F(TrackingIdIndexTest, QueriesTheKeyExpression) {
-  GOOGLESQL_ASSERT_OK(InsertProducts());
   EXPECT_THAT(Query(R"(SELECT product_id FROM app.product
                        WHERE scope_id = 1
                          AND type = 'type.googleapis.com/example.proto.FormSubmission'
                          AND JSON_VALUE(proto_data, '$.7.10') = 't1')"),
               IsOkAndHoldsRows({{2}}));
+
+  // The query scans the index. The emulator accepts the hint on the
+  // null-filtered index because the predicate repeats the key expression
+  // with IS NOT NULL.
+  constexpr char kTrackingId[] = R"(CASE
+        WHEN type = 'type.googleapis.com/example.proto.FormSubmission'
+        THEN JSON_VALUE(proto_data, '$.7.10')
+        ELSE NULL
+      END)";
+  const std::string indexed_query = absl::StrCat(
+      "SELECT product_id, ", kTrackingId, " AS tracking_id\n",
+      "FROM app.product@{FORCE_INDEX=`app.tracking_id_index`}\n",
+      "WHERE scope_id = 1\n",
+      "  AND type = 'type.googleapis.com/example.proto.FormSubmission'\n",
+      "  AND ", kTrackingId, " IS NOT NULL\n",
+      "  AND ", kTrackingId, " >= 't1'\n",
+      "  AND ", kTrackingId, " < 't3'\n",
+      "ORDER BY tracking_id");
+  EXPECT_THAT(Query(indexed_query), IsOkAndHoldsRows({{2, "t1"}}));
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
+  EXPECT_THAT(ddl, testing::Contains(testing::AllOf(
+                       testing::HasSubstr("CREATE NULL_FILTERED INDEX "
+                                          "app.tracking_id_index "
+                                          "ON app.product(scope_id, type, (CASE"),
+                       testing::HasSubstr("ELSE NULL"))));
 }
 
 // The query scans the index. The emulator accepts the hint on the
@@ -497,7 +469,7 @@ TEST_F(TrackingIdIndexTest, ForceIndexWithRepeatedKeyExpression) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
-TEST_F(TrackingIdIndexTest, PrintsHiddenColumnInsteadOfExpressionKey) {
+TEST_F(TrackingIdIndexTest, PrintsTheIndexAsDeclared) {
   EXPECT_THAT(
       GetDatabaseDdl(),
       IsOkAndHolds(ElementsAre(
@@ -508,21 +480,18 @@ TEST_F(TrackingIdIndexTest, PrintsHiddenColumnInsteadOfExpressionKey) {
           "  type STRING(MAX),\n"
           "  proto_data JSON,\n"
           "  semantic_version INT64,\n"
-          "  _ExpressionIndex_tracking_id_index_0 STRING(MAX) AS "
-          "(CASE\n"
+          ") PRIMARY KEY(scope_id, product_id)",
+          "CREATE NULL_FILTERED INDEX app.tracking_id_index ON "
+          "app.product(scope_id, type, (CASE\n"
           "                WHEN type = 'type.googleapis.com/example."
           "proto.FormSubmission'\n"
           "                THEN JSON_VALUE(proto_data, '$.7.10')\n"
           "                ELSE NULL\n"
-          "            END) HIDDEN,\n"
-          ") PRIMARY KEY(scope_id, product_id)",
-          "CREATE NULL_FILTERED INDEX app.tracking_id_index ON "
-          "app.product(scope_id, type)")));
+          "            END))")));
 }
 
-// The parenthesized CASE key prints as a parenthesized generated column, so
-// the printed DDL re-applies and prints the same again. The re-created index
-// has only the column keys, and the hidden column is no longer tied to it.
+// Re-creating a database from its printed DDL must reproduce the same schema
+// and index contents.
 TEST_F(TrackingIdIndexTest, PrintedDdlReappliesToFreshDatabase) {
   GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
   GOOGLESQL_ASSERT_OK(ResetDatabase());
@@ -532,21 +501,28 @@ TEST_F(TrackingIdIndexTest, PrintedDdlReappliesToFreshDatabase) {
 
 // Migration runners re-issue CREATE INDEX IF NOT EXISTS on every run.
 TEST_F(TrackingIdIndexTest, IfNotExistsIsIdempotent) {
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
   GOOGLESQL_EXPECT_OK(UpdateSchema({absl::StrCat(
       "CREATE NULL_FILTERED INDEX IF NOT EXISTS ",
       absl::string_view(kIndexDdl).substr(
           absl::string_view("CREATE NULL_FILTERED INDEX ").size()))}));
+  EXPECT_THAT(GetDatabaseDdl(), IsOkAndHolds(testing::ElementsAreArray(ddl)));
 }
 
-// DROP INDEX keeps the injected column, so the same CREATE INDEX fails.
-TEST_F(TrackingIdIndexTest, DropAndRecreateFailsOnLeftoverHiddenColumn) {
+TEST_F(TrackingIdIndexTest, DropAndRecreate) {
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, kSubmission, R"({"7":{"10":"t2"}})"));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, kSubmission, R"({"7":{"10":"t1"}})"));
+  GOOGLESQL_ASSERT_OK(InsertProduct(1, 3, kOther, R"({"7":{"10":"t0"}})"));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl, GetDatabaseDdl());
+
   GOOGLESQL_ASSERT_OK(
       UpdateSchema({"DROP INDEX app.tracking_id_index"}));
-  EXPECT_THAT(UpdateSchema({kIndexDdl}),
-              StatusIs(absl::StatusCode::kFailedPrecondition,
-                       HasSubstr("Duplicate column name app.product._"
-                                 "ExpressionIndex_tracking_id_"
-                                 "index_0")));
+  GOOGLESQL_ASSERT_OK(UpdateSchema({kIndexDdl}));
+  EXPECT_THAT(GetDatabaseDdl(), IsOkAndHolds(testing::ElementsAreArray(ddl)));
+  EXPECT_THAT(ReadAllWithIndex("app.product",
+                               "app.tracking_id_index",
+                               {"scope_id", "product_id"}),
+              IsOkAndHoldsRows({{1, 2}, {1, 1}}));
 }
 
 }  // namespace

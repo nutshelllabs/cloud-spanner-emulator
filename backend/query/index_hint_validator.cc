@@ -232,10 +232,10 @@ bool SameExpression(const googlesql::ResolvedExpr* query_expr,
   }
 }
 
-// The indexed table's columns that key `index`: the source columns of its key
-// columns, then one column per expression key. An expression key is not stored
-// in the index data table; the schema updater instead injects a hidden
-// generated column named _ExpressionIndex_<index>_<k> into the indexed table.
+// The indexed table's columns that key `index`, in key order. The source of an
+// expression key is the hidden generated column _ExpressionIndex_<index>_<k>
+// that the schema updater injects into the indexed table; any such column not
+// among the key columns' sources is appended.
 std::vector<const Column*> IndexKeySourceColumns(const Index* index) {
   std::vector<const Column*> keys;
   for (const KeyColumn* key_column : index->key_columns()) {

@@ -781,7 +781,9 @@ void index_key_part() :
 {}
 {
   LOOKAHEAD(function_expression()) function_expression()
+      [ <ASC> #asc | <DESC> #desc ]
   | "(" expression() #expression ")"
+      [ <ASC> #asc | <DESC> #desc ]
   | key_part()
 }
 

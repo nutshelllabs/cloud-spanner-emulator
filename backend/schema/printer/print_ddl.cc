@@ -236,8 +236,19 @@ std::string PrintIndex(const Index* index) {
 
   std::vector<std::string> pk_clause;
   pk_clause.reserve(index->key_columns().size());
-  for (int i = 0; i < index->key_columns().size(); ++i) {
-    pk_clause.push_back(PrintKeyColumn(index->key_columns()[i]));
+  for (const KeyColumn* key_column : index->key_columns()) {
+    // An expression key is keyed by the hidden column injected for it; print
+    // the expression as it was declared.
+    const Column* source_column = key_column->column()->source_column();
+    if (source_column != nullptr &&
+        source_column->is_expression_index_injected_column() &&
+        source_column->expression().has_value()) {
+      pk_clause.push_back(absl::StrCat(*source_column->expression(),
+                                       key_column->is_descending() ? " DESC"
+                                                                   : ""));
+      continue;
+    }
+    pk_clause.push_back(PrintKeyColumn(key_column));
   }
   absl::StrAppend(&ddl_string, absl::StrJoin(pk_clause, ", "), ")");
 
@@ -614,6 +625,10 @@ std::string PrintTable(const Table* table) {
   std::string table_string =
       absl::Substitute("CREATE TABLE $0 (\n", PrintName(table->Name()));
   for (const Column* column : table->columns()) {
+    // Columns injected for expression index keys are printed by their index.
+    if (column->is_expression_index_injected_column()) {
+      continue;
+    }
     absl::StrAppend(&table_string, "  ", PrintColumn(column), ",\n");
   }
   for (const ForeignKey* foreign_key : table->foreign_keys()) {

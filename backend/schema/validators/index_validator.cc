@@ -102,12 +102,7 @@ absl::Status IndexValidator::Validate(const Index* index,
   }
 
   if (index->key_columns_.empty()) {
-    // Expression indexes do not have their columns stored in the emulator
-    // because they are not used at query time. They are allowed to not have
-    // any keys.
-    if (!index->is_expression_index()) {
-      return error::IndexWithNoKeys(index->name_);
-    }
+    return error::IndexWithNoKeys(index->name_);
   }
 
   CaseInsensitiveStringSet keys_set;

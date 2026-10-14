@@ -2949,6 +2949,166 @@ TEST_P(SchemaUpdaterTest, GeneratedColumnNonDeterministicFunction) {
                 .message())));
   }
 }
+
+// An expression key is keyed by a hidden, non-stored generated column that
+// CreateIndex injects into the indexed table.
+TEST_P(SchemaUpdaterTest, CreateIndexWithExpressionKeys) {
+  if (GetParam() == POSTGRESQL) GTEST_SKIP();
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto schema, CreateSchema({R"sql(
+      CREATE TABLE T (
+        k1 INT64 NOT NULL,
+        c1 STRING(MAX),
+        c2 INT64,
+        j1 JSON
+      ) PRIMARY KEY (k1)
+    )sql",
+                                                  R"sql(
+      CREATE NULL_FILTERED INDEX Idx ON T(c1, JSON_VALUE(j1, '$.id') DESC)
+          STORING (c2)
+    )sql"}));
+
+  const Table* t = schema->FindTable("T");
+  const Index* idx = schema->FindIndex("Idx");
+  ASSERT_NE(idx, nullptr);
+  EXPECT_TRUE(idx->is_expression_index());
+  ASSERT_EQ(idx->key_columns().size(), 2);
+  EXPECT_THAT(idx->key_columns()[0]->column(),
+              SourceColumnIs(t->FindColumn("c1")));
+
+  const Column* injected = t->FindColumn("_ExpressionIndex_Idx_0");
+  ASSERT_NE(injected, nullptr);
+  EXPECT_TRUE(injected->is_expression_index_injected_column());
+  EXPECT_TRUE(injected->hidden());
+  EXPECT_TRUE(injected->is_generated());
+  EXPECT_FALSE(injected->is_stored());
+  EXPECT_EQ(injected->expression(), "JSON_VALUE(j1, '$.id')");
+  EXPECT_THAT(injected->dependent_columns(),
+              testing::ElementsAre(t->FindColumn("j1")));
+
+  const KeyColumn* expr_key = idx->key_columns()[1];
+  EXPECT_THAT(expr_key->column(),
+              ColumnIs("_ExpressionIndex_Idx_0", type_factory_.get_string()));
+  EXPECT_THAT(expr_key->column(), SourceColumnIs(injected));
+  EXPECT_TRUE(expr_key->is_descending());
+  EXPECT_FALSE(expr_key->column()->is_nullable());
+
+  auto data_pk = idx->index_data_table()->primary_key();
+  ASSERT_EQ(data_pk.size(), 3);
+  EXPECT_EQ(data_pk[1]->column(), expr_key->column());
+  EXPECT_THAT(data_pk[2]->column(), SourceColumnIs(t->FindColumn("k1")));
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto ddl_statements,
+                                 PrintDDLStatements(schema.get()));
+  EXPECT_THAT(ddl_statements,
+              testing::ElementsAre(
+                  "CREATE TABLE T (\n"
+                  "  k1 INT64 NOT NULL,\n"
+                  "  c1 STRING(MAX),\n"
+                  "  c2 INT64,\n"
+                  "  j1 JSON,\n"
+                  ") PRIMARY KEY(k1)",
+                  "CREATE NULL_FILTERED INDEX Idx ON "
+                  "T(c1, JSON_VALUE(j1, '$.id') DESC) STORING (c2)"));
+}
+
+TEST_P(SchemaUpdaterTest, CreateIndexWithExpressionKey_NullableKey) {
+  if (GetParam() == POSTGRESQL) GTEST_SKIP();
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto schema, CreateSchema({R"sql(
+      CREATE TABLE T (
+        k1 INT64 NOT NULL,
+        c1 STRING(MAX)
+      ) PRIMARY KEY (k1)
+    )sql",
+                                                  R"sql(
+      CREATE INDEX Idx ON T(LOWER(c1))
+    )sql"}));
+  const Index* idx = schema->FindIndex("Idx");
+  ASSERT_NE(idx, nullptr);
+  ASSERT_EQ(idx->key_columns().size(), 1);
+  EXPECT_TRUE(idx->key_columns()[0]->column()->is_nullable());
+}
+
+TEST_P(SchemaUpdaterTest, CreateIndexWithExpressionKey_InvalidExpressions) {
+  if (GetParam() == POSTGRESQL) GTEST_SKIP();
+  const std::string table = R"sql(
+      CREATE TABLE T (
+        k1 INT64 NOT NULL,
+        c1 STRING(MAX),
+        j1 JSON
+      ) PRIMARY KEY (k1)
+    )sql";
+
+  auto status_of = [&](const std::string& index) {
+    return CreateSchema({table, index}).status();
+  };
+
+  // JSON is not a valid key type.
+  EXPECT_EQ(status_of("CREATE INDEX Idx ON T(JSON_QUERY(j1, '$.x'))"),
+            error::IndexRefsUnsupportedColumn("Idx", "JSON"));
+
+  // Column references must resolve against the indexed table.
+  EXPECT_EQ(status_of("CREATE INDEX Idx ON T(LOWER(nope))").code(),
+            absl::StatusCode::kInvalidArgument)
+      << status_of("CREATE INDEX Idx ON T(LOWER(nope))");
+
+  // Non-deterministic functions cannot be indexed.
+  EXPECT_EQ(status_of("CREATE INDEX Idx ON T(TIMESTAMP_ADD("
+                      "CURRENT_TIMESTAMP(), INTERVAL k1 SECOND))")
+                .code(),
+            absl::StatusCode::kFailedPrecondition);
+
+  // Subqueries are not scalar expressions.
+  EXPECT_EQ(status_of("CREATE INDEX Idx ON T((SELECT c1))").code(),
+            absl::StatusCode::kInvalidArgument)
+      << status_of("CREATE INDEX Idx ON T((SELECT c1))");
+}
+
+TEST_P(SchemaUpdaterTest, CreateIndexWithExpressionKey_DependentColumnChanges) {
+  if (GetParam() == POSTGRESQL) GTEST_SKIP();
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto schema, CreateSchema({R"sql(
+      CREATE TABLE T (
+        k1 INT64 NOT NULL,
+        c1 STRING(MAX),
+        c2 STRING(MAX)
+      ) PRIMARY KEY (k1)
+    )sql",
+                                                  R"sql(
+      CREATE INDEX Idx ON T(LOWER(c1))
+    )sql"}));
+
+  EXPECT_THAT(UpdateSchema(schema.get(), {R"sql(
+      ALTER TABLE T DROP COLUMN c1
+    )sql"}),
+              StatusIs(error::InvalidDropColumnWithDependency("c1", "T", "Idx")));
+
+  EXPECT_THAT(UpdateSchema(schema.get(), {R"sql(
+      ALTER TABLE T ALTER COLUMN c1 BYTES(MAX)
+    )sql"}),
+              StatusIs(error::AlterColumnUsedByIndexExpression("c1", "T", "Idx")));
+
+  // The injected column belongs to the index.
+  EXPECT_THAT(UpdateSchema(schema.get(),
+                           {"ALTER TABLE T DROP COLUMN _ExpressionIndex_Idx_0"}),
+              StatusIs(error::CannotAlterExpressionIndexColumn(
+                  "T", "_ExpressionIndex_Idx_0", "Idx")));
+
+  // Columns the expression does not read, and the index itself, can go. The
+  // index takes its injected column with it.
+  GOOGLESQL_EXPECT_OK(UpdateSchema(schema.get(), {R"sql(
+      ALTER TABLE T DROP COLUMN c2
+    )sql"}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(auto dropped, UpdateSchema(schema.get(), {R"sql(
+      DROP INDEX Idx
+    )sql"}));
+  EXPECT_EQ(dropped->FindTable("T")->FindColumn("_ExpressionIndex_Idx_0"),
+            nullptr);
+  GOOGLESQL_EXPECT_OK(UpdateSchema(dropped.get(), {R"sql(
+      ALTER TABLE T DROP COLUMN c1
+    )sql"}));
+  GOOGLESQL_EXPECT_OK(
+      UpdateSchema(dropped.get(), {"CREATE INDEX Idx ON T(LOWER(c1))"}));
+}
+
 }  // namespace
 
 }  // namespace test
