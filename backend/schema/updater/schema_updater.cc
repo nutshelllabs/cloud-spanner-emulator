@@ -299,7 +299,8 @@ class SchemaUpdaterImpl {
       const database_api::DatabaseDialect& dialect, const Table* indexed_table);
 
   absl::StatusOr<const googlesql::Type*> GetExpressionIndexColumnType(
-      absl::string_view expression, const Table* table);
+      absl::string_view index_name, absl::string_view expression,
+      const Table* table);
 
   absl::Status AnalyzeGeneratedColumn(
       absl::string_view expression, const std::string& column_name,
@@ -1966,8 +1967,9 @@ absl::Status SchemaUpdaterImpl::AddGeneratedColumnsForExpressionIndex(
                                         .original_expression());
     }
 
-    GOOGLESQL_ASSIGN_OR_RETURN(const googlesql::Type* column_type,
-                     GetExpressionIndexColumnType(expression, indexed_table));
+    GOOGLESQL_ASSIGN_OR_RETURN(
+        const googlesql::Type* column_type,
+        GetExpressionIndexColumnType(index_name, expression, indexed_table));
     if (!IsSupportedKeyColumnType(column_type, /*is_vector_index=*/false)) {
       return error::IndexRefsUnsupportedColumn(index_name,
                                                ToString(column_type));
@@ -1993,7 +1995,8 @@ absl::Status SchemaUpdaterImpl::AddGeneratedColumnsForExpressionIndex(
 }
 
 absl::StatusOr<const googlesql::Type*>
-SchemaUpdaterImpl::GetExpressionIndexColumnType(absl::string_view expression,
+SchemaUpdaterImpl::GetExpressionIndexColumnType(absl::string_view index_name,
+                                                absl::string_view expression,
                                                 const Table* table) {
   std::vector<googlesql::SimpleTable::NameAndType> name_and_types;
   GOOGLESQL_RETURN_IF_ERROR(InitColumnNameAndTypesFromTable(
@@ -2008,6 +2011,12 @@ SchemaUpdaterImpl::GetExpressionIndexColumnType(absl::string_view expression,
       /*dependent_sequences=*/nullptr,
       /*allow_volatile_expression=*/false, &udf_dependencies,
       /*is_pending_commit_timestamp=*/nullptr, &column_type));
+  if (!udf_dependencies.empty()) {
+    return error::IndexExpressionRefsUdf(index_name, expression);
+  }
+  if (dependent_column_names.empty()) {
+    return error::IndexExpressionRefsNoColumn(index_name, expression);
+  }
   return column_type;
 }
 

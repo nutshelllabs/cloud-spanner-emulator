@@ -3681,6 +3681,19 @@ TEST_P(SchemaUpdaterTest, CreateIndexWithExpressionKey_InvalidExpressions) {
   EXPECT_EQ(status_of("CREATE INDEX Idx ON T((SELECT c1))").code(),
             absl::StatusCode::kInvalidArgument)
       << status_of("CREATE INDEX Idx ON T((SELECT c1))");
+
+  // Constant expressions index nothing.
+  EXPECT_EQ(status_of("CREATE INDEX Idx ON T(LOWER('a'))"),
+            error::IndexExpressionRefsNoColumn("Idx", "LOWER('a')"));
+
+  // User-defined functions cannot be indexed.
+  EXPECT_EQ(CreateSchema({table,
+                          R"sql(
+      CREATE FUNCTION Shout(s STRING) RETURNS STRING SQL SECURITY INVOKER
+      AS (UPPER(s)))sql",
+                          "CREATE INDEX Idx ON T(Shout(c1))"})
+                .status(),
+            error::IndexExpressionRefsUdf("Idx", "Shout(c1)"));
 }
 
 TEST_P(SchemaUpdaterTest, CreateIndexWithExpressionKey_DependentColumnChanges) {
