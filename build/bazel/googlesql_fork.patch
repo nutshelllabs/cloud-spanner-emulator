@@ -1,0 +1,236 @@
+diff --git a/googlesql/reference_impl/algebrizer_graph.cc b/googlesql/reference_impl/algebrizer_graph.cc
+index 9a3449a7..870e7d5e 100644
+--- a/googlesql/reference_impl/algebrizer_graph.cc
++++ b/googlesql/reference_impl/algebrizer_graph.cc
+@@ -591,6 +591,49 @@ Algebrizer::AlgebrizeGraphLinearScan(
+   return child_op;
+ }
+ 
++// Returns true if any node under `path_scans` references a column produced by
++// `input_scan`, i.e. the graph pattern is correlated with its input.
++//
++// No query the resolver accepts is correlated this way today: a prior
++// statement's variable may only appear in a MATCH's outermost WHERE, which
++// becomes the join condition. This guards against that rule being relaxed.
++static absl::StatusOr<bool> GraphPatternReferencesInputScan(
++    absl::Span<const std::unique_ptr<const ResolvedGraphPathScan>> path_scans,
++    const ResolvedScan* input_scan) {
++  class InputColumnRefVisitor : public ResolvedASTVisitor {
++   public:
++    explicit InputColumnRefVisitor(
++        const absl::flat_hash_set<ResolvedColumn>* input_columns)
++        : input_columns_(input_columns) {}
++
++    bool found() const { return found_; }
++
++    absl::Status VisitResolvedColumnRef(
++        const ResolvedColumnRef* node) override {
++      if (input_columns_->contains(node->column())) {
++        found_ = true;
++      }
++      return DefaultVisit(node);
++    }
++
++   private:
++    const absl::flat_hash_set<ResolvedColumn>* input_columns_;
++    bool found_ = false;
++  };
++
++  const absl::flat_hash_set<ResolvedColumn> input_columns(
++      input_scan->column_list().begin(), input_scan->column_list().end());
++  InputColumnRefVisitor visitor(&input_columns);
++  for (const std::unique_ptr<const ResolvedGraphPathScan>& path_scan :
++       path_scans) {
++    GOOGLESQL_RETURN_IF_ERROR(path_scan->Accept(&visitor));
++    if (visitor.found()) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ absl::StatusOr<std::unique_ptr<RelationalOp>> Algebrizer::AlgebrizeGraphScan(
+     const ResolvedGraphScan* graph_scan,
+     std::vector<FilterConjunctInfo*>* active_conjuncts) {
+@@ -628,10 +671,25 @@ absl::StatusOr<std::unique_ptr<RelationalOp>> Algebrizer::AlgebrizeGraphScan(
+                                       /*from_index=*/0, active_conjuncts_arg);
+   };
+ 
+-  return AlgebrizeJoinScanInternal(
+-      graph_scan->optional() ? JoinOp::kLeftOuterJoin : JoinOp::kCrossApply,
+-      graph_scan->filter_expr(), graph_scan->input_scan(), right_output_columns,
+-      right_scan_algebrizer_cb, active_conjuncts);
++  // A pattern that does not reference its input's columns is a plain join on
++  // <filter_expr>, so it is evaluated once instead of once per input row and
++  // the multiply-declared variable equalities can use a hash join.
++  JoinOp::JoinKind join_kind = JoinOp::kCrossApply;
++  if (graph_scan->optional()) {
++    join_kind = JoinOp::kLeftOuterJoin;
++  } else {
++    GOOGLESQL_ASSIGN_OR_RETURN(
++        const bool correlated,
++        GraphPatternReferencesInputScan(graph_scan->input_scan_list(),
++                                        graph_scan->input_scan()));
++    if (!correlated) {
++      join_kind = JoinOp::kInnerJoin;
++    }
++  }
++  return AlgebrizeJoinScanInternal(join_kind, graph_scan->filter_expr(),
++                                   graph_scan->input_scan(),
++                                   right_output_columns,
++                                   right_scan_algebrizer_cb, active_conjuncts);
+ }
+ 
+ absl::StatusOr<std::unique_ptr<RelationalOp>>
+diff --git a/googlesql/reference_impl/relational_op.cc b/googlesql/reference_impl/relational_op.cc
+index 83d466fe..4702ca2b 100644
+--- a/googlesql/reference_impl/relational_op.cc
++++ b/googlesql/reference_impl/relational_op.cc
+@@ -6300,6 +6300,117 @@ class GraphPathTupleIterator : public TupleIterator {
+                                .path_length = Value::Int64(len)};
+   }
+ 
++  // Positions of a factor's subpaths grouped by the identifier ExtendPath
++  // compares against the tail of the current path. This is only a pre-filter:
++  // ExtendPath still decides every match, so duplicates, edge orientation and
++  // self-edges behave exactly as they do when every subpath is tried.
++  struct SubpathIndex {
++    // Edge factors: positions by source node identifier. Node and subpath
++    // factors: positions by the identifier of the leading node.
++    absl::flat_hash_map<std::string, std::vector<int>> by_source_or_head;
++    // Edge factors only: positions by destination node identifier.
++    absl::flat_hash_map<std::string, std::vector<int>> by_dest;
++    // Subpaths whose shape ExtendPath would reject. Always tried, so the
++    // error it raises is unchanged.
++    std::vector<int> unindexed;
++  };
++
++  absl::StatusOr<SubpathIndex> IndexSubpaths(
++      const std::vector<std::vector<FactorAndCost>>& subpaths,
++      bool is_edge_factor) {
++    SubpathIndex index;
++    for (int idx = 0; idx < subpaths.size(); ++idx) {
++      if (subpaths[idx].empty()) {
++        index.unindexed.push_back(idx);
++        continue;
++      }
++      const Value& front = subpaths[idx].front().factor;
++      if (!front.type()->IsGraphElement() || front.is_null()) {
++        index.unindexed.push_back(idx);
++      } else if (is_edge_factor) {
++        if (subpaths[idx].size() != 1 || !front.IsEdge()) {
++          index.unindexed.push_back(idx);
++        } else {
++          index.by_source_or_head[std::string(front.GetSourceNodeIdentifier())]
++              .push_back(idx);
++          index.by_dest[std::string(front.GetDestNodeIdentifier())]
++              .push_back(idx);
++        }
++      } else if (!front.IsNode()) {
++        index.unindexed.push_back(idx);
++      } else {
++        index.by_source_or_head[std::string(front.GetIdentifier())].push_back(
++            idx);
++      }
++      GOOGLESQL_RETURN_IF_ERROR(
++          PeriodicallyVerifyNotAborted(context_, ++num_steps_computed_));
++    }
++    return index;
++  }
++
++  // Fills `candidates` with the positions, ascending, of the subpaths that
++  // may extend `path`. Falls back to every position when the path tail is not
++  // an element ExtendPath can compare, so its checks still run.
++  static void CandidateSubpaths(const SubpathIndex& index, bool is_edge_factor,
++                                const std::vector<FactorAndCost>& path,
++                                bool is_src_facing, int num_subpaths,
++                                std::vector<int>* candidates) {
++    candidates->clear();
++    const Value& tail = path.back().factor;
++    const bool tail_is_element =
++        tail.type()->IsGraphElement() && !tail.is_null();
++    if (!tail_is_element || (is_edge_factor && !tail.IsNode())) {
++      candidates->resize(num_subpaths);
++      for (int idx = 0; idx < num_subpaths; ++idx) (*candidates)[idx] = idx;
++      return;
++    }
++    static const std::vector<int> kNone;
++    auto lookup = [](const absl::flat_hash_map<std::string, std::vector<int>>&
++                         positions,
++                     absl::string_view key) -> const std::vector<int>& {
++      auto it = positions.find(key);
++      return it == positions.end() ? kNone : it->second;
++    };
++    if (is_edge_factor) {
++      // An edge joins a node tail through its source (right-pointing) or its
++      // destination (left-pointing); ExtendPath applies the orientation.
++      const std::vector<int>& by_source =
++          lookup(index.by_source_or_head, tail.GetIdentifier());
++      const std::vector<int>& by_dest =
++          lookup(index.by_dest, tail.GetIdentifier());
++      candidates->reserve(by_source.size() + by_dest.size() +
++                          index.unindexed.size());
++      size_t a = 0, b = 0;
++      while (a < by_source.size() || b < by_dest.size()) {
++        if (b == by_dest.size() ||
++            (a < by_source.size() && by_source[a] < by_dest[b])) {
++          candidates->push_back(by_source[a++]);
++        } else if (a == by_source.size() || by_dest[b] < by_source[a]) {
++          candidates->push_back(by_dest[b++]);
++        } else {
++          // A self-edge sits in both lists; ExtendPath handles it once.
++          candidates->push_back(by_source[a]);
++          ++a;
++          ++b;
++        }
++      }
++    } else {
++      // A node or subpath joins an edge tail at the node the edge is facing,
++      // or must be the same node when two node patterns are consecutive.
++      absl::string_view key =
++          tail.IsEdge() ? (is_src_facing ? tail.GetSourceNodeIdentifier()
++                                         : tail.GetDestNodeIdentifier())
++                        : tail.GetIdentifier();
++      const std::vector<int>& matches = lookup(index.by_source_or_head, key);
++      candidates->assign(matches.begin(), matches.end());
++    }
++    if (!index.unindexed.empty()) {
++      candidates->insert(candidates->end(), index.unindexed.begin(),
++                         index.unindexed.end());
++      std::sort(candidates->begin(), candidates->end());
++    }
++  }
++
+   absl::Status MaterializeAllPaths() {
+     // Materialize each scan, then join the path elements together.
+     // This is because each edge is a generator that encapsulates M*N actual
+@@ -6336,13 +6447,25 @@ class GraphPathTupleIterator : public TupleIterator {
+           ExtractSubpathsFromPathFactor(path_factor_iterators_[i].get(),
+                                         cost_slot_indices_[i]));
+ 
+-      // This could be changed to a hash-join in the future.
++      // Index the new subpaths by the identifier ExtendPath compares against
++      // the tail of the current path, so each path only visits the subpaths
++      // that can join it instead of every subpath of the factor.
++      const bool is_edge_factor = edge_orientations_[i].has_value();
++      GOOGLESQL_ASSIGN_OR_RETURN(
++          const SubpathIndex index, IndexSubpaths(cur_subpaths, is_edge_factor));
+       std::vector<PathAndEndOrientation> new_paths;
++      std::vector<int> candidates;
+       for (const auto& [path, is_src_facing] : paths) {
+-        for (const std::vector<FactorAndCost>& subpath : cur_subpaths) {
+-          GOOGLESQL_RETURN_IF_ERROR(
+-              ExtendPath(path, subpath, i, is_src_facing, new_paths));
++        CandidateSubpaths(index, is_edge_factor, path, is_src_facing,
++                          static_cast<int>(cur_subpaths.size()), &candidates);
++        for (int idx : candidates) {
++          GOOGLESQL_RETURN_IF_ERROR(ExtendPath(path, cur_subpaths[idx], i,
++                                               is_src_facing, new_paths));
+         }
++        // ExtendPath checks for cancellation, but a path with no candidates
++        // never reaches it, so check once per path as well.
++        GOOGLESQL_RETURN_IF_ERROR(
++            PeriodicallyVerifyNotAborted(context_, ++num_steps_computed_));
+       }
+ 
+       paths = std::move(new_paths);
