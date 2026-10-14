@@ -3226,6 +3226,29 @@ TEST_P(QueryEngineTest, TestMlQuery_WithParameters) {
   }
 }
 
+// A quantified path with a lower bound of 0 yields each zero-length path
+// exactly once, alongside the one-hop paths.
+TEST_P(QueryEngineTest, TestPropertyGraphZeroLengthQuantifiedPath) {
+  if (GetParam() == database_api::DatabaseDialect::POSTGRESQL) {
+    GTEST_SKIP();
+  }
+  Query query{
+      "GRAPH test_graph "
+      "MATCH (a)-[e]->{0,1}(b) "
+      "RETURN a.id AS a_id, b.id AS b_id"};
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      QueryResult result,
+      query_engine().ExecuteSql(query, QueryContext{property_graph_schema(),
+                                                    property_graph_reader()}));
+  ASSERT_NE(result.rows, nullptr);
+  EXPECT_THAT(GetAllColumnValues(std::move(result.rows)),
+              IsOkAndHolds(UnorderedElementsAre(
+                  ElementsAre(Int64(1), Int64(1)), ElementsAre(Int64(2), Int64(2)),
+                  ElementsAre(Int64(4), Int64(4)), ElementsAre(Int64(1), Int64(2)),
+                  ElementsAre(Int64(2), Int64(4)), ElementsAre(Int64(4), Int64(1)),
+                  ElementsAre(Int64(1), Int64(4)))));
+}
+
 TEST_P(QueryEngineTest, TestPropertyGraphBasicQuery) {
   if (GetParam() == database_api::DatabaseDialect::POSTGRESQL) {
     GTEST_SKIP();
