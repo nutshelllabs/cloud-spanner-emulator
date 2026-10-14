@@ -234,11 +234,17 @@ bazel_dep(name = "tcmalloc", version = "0.0.0-20250927-12f2552")
 bazel_dep(name = "googlesql", version = "2026.7.2", repo_name = "com_google_googlesql")
 archive_override(
     module_name = "googlesql",
+    # googlesql_fork.patch holds two commits on top of 2026.7.2: chained-MATCH
+    # inner joins and indexed graph path extension. It goes first, the other
+    # patch builds on it.
     # Patches applied:
     # - Give visibility to GoogleSQL's base library to reuse some utilities
     integrity = "sha256-9zT65nfWcsYaJ41WJHO/iuLQF/R9TdKzf6Jh5RNoUng=",
     patch_strip = 1,
-    patches = ["//build/bazel:googlesql.patch"],
+    patches = [
+        "//build/bazel:googlesql_fork.patch",
+        "//build/bazel:googlesql.patch",
+    ],
     strip_prefix = "googlesql-2026.7.2",
     urls = ["https://github.com/google/googlesql/archive/refs/tags/2026.7.2.zip"],
 )
