@@ -8780,6 +8780,92 @@ TEST(ExpressionIndex, CreateExpressionIndex) {
                   )pb")));
 }
 
+TEST(ExpressionIndex, CanParseExpressionKeysWithColumnKeysAndStoring) {
+  EXPECT_THAT(
+      ParseDDLStatement(
+          R"sql(
+            CREATE NULL_FILTERED INDEX ProductsByTracking
+                ON Products(ScopeId, Type, JSON_VALUE(ProtoData, '$.7.10'),
+                            LOWER(Name), ((Price + Tax) * 2))
+                STORING (SemanticVersion)
+          )sql"),
+      IsOkAndHolds(test::EqualsProto(
+          R"pb(
+            create_index {
+              index_name: "ProductsByTracking"
+              index_base_name: "Products"
+              key { key_name: "ScopeId" }
+              key { key_name: "Type" }
+              key {
+                key_name: "JSON_VALUE(ProtoData, '$.7.10')"
+                expression_index { expression: "JSON_VALUE(ProtoData, '$.7.10')" }
+              }
+              key {
+                key_name: "LOWER(Name)"
+                expression_index { expression: "LOWER(Name)" }
+              }
+              key {
+                key_name: "((Price + Tax) * 2)"
+                expression_index { expression: "((Price + Tax) * 2)" }
+              }
+              null_filtered: true
+              stored_column_definition { name: "SemanticVersion" }
+            }
+          )pb")));
+}
+
+// An index that looks up products by a tracking id in their JSON data.
+TEST(ExpressionIndex, CanParseParenthesizedMultiLineCaseExpression) {
+  EXPECT_THAT(
+      ParseDDLStatement(
+          R"sql(
+            CREATE NULL_FILTERED INDEX app.tracking_id_index
+                ON app.product (scope_id, type, (CASE
+                    WHEN type = 'type.googleapis.com/example.proto.FormSubmission'
+                    THEN JSON_VALUE(proto_data, '$.7.10')
+                    ELSE NULL
+                END))
+          )sql"),
+      IsOkAndHolds(test::EqualsProto(
+          R"pb(
+            create_index {
+              index_name: "app.tracking_id_index"
+              index_base_name: "app.product"
+              key { key_name: "scope_id" }
+              key { key_name: "type" }
+              key {
+                key_name: "(CASE\n                    WHEN type = 'type.googleapis.com/example.proto.FormSubmission'\n                    THEN JSON_VALUE(proto_data, '$.7.10')\n                    ELSE NULL\n                END)"
+                expression_index {
+                  expression: "(CASE\n                    WHEN type = 'type.googleapis.com/example.proto.FormSubmission'\n                    THEN JSON_VALUE(proto_data, '$.7.10')\n                    ELSE NULL\n                END)"
+                }
+              }
+              null_filtered: true
+            }
+          )pb")));
+}
+
+TEST(ExpressionIndex, CannotParseUnbalancedExpressionKey) {
+  EXPECT_THAT(ParseDDLStatement(
+                  R"sql(
+                    CREATE INDEX Idx ON Products(LOWER(Name)
+                  )sql"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+// Expression keys take no sort order, and an unparenthesized operator
+// expression is not a key.
+TEST(ExpressionIndex, CannotParseSortOrderOrBareOperatorOnExpressionKey) {
+  for (const char* ddl : {
+           "CREATE INDEX Idx ON Products(LOWER(Name) DESC)",
+           "CREATE INDEX Idx ON Products((LOWER(Name)) DESC)",
+           "CREATE INDEX Idx ON Products((Price + Tax) * 2)",
+       }) {
+    SCOPED_TRACE(ddl);
+    EXPECT_THAT(ParseDDLStatement(ddl),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
 TEST(ParseCreateQueue, CanParseCreateQueue) {
   EXPECT_THAT(ParseDDLStatement(R"sql(
     CREATE QUEUE myqueue (
