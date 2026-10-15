@@ -239,6 +239,9 @@ archive_override(
     # patch builds on it.
     # Patches applied:
     # - Give visibility to GoogleSQL's base library to reuse some utilities
+    # - Type the starting nodes of a quantified graph path with a lower bound
+    #   of 0 as the path's head column, not as a node carrying every property
+    #   declared in the graph, so casting them to the path type cannot fail
     integrity = "sha256-9zT65nfWcsYaJ41WJHO/iuLQF/R9TdKzf6Jh5RNoUng=",
     patch_strip = 1,
     patches = [

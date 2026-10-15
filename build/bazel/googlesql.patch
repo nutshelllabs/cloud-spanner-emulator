@@ -469,6 +469,79 @@ index f9aedb86..6c7e2463 100644
  
    friend constexpr Value::Metadata::Metadata(TypeKind kind, bool is_null,
                                               bool preserves_order,
+diff --git a/googlesql/reference_impl/algebrizer.h b/googlesql/reference_impl/algebrizer.h
+--- a/googlesql/reference_impl/algebrizer.h
++++ b/googlesql/reference_impl/algebrizer.h
+@@ -704,7 +704,9 @@
+   absl::StatusOr<std::unique_ptr<RelationalOp>> AlgebrizeGraphPathScan(
+       const ResolvedGraphPathScan* path_scan,
+       std::vector<FilterConjunctInfo*>* active_conjuncts);
+-  absl::StatusOr<std::unique_ptr<RelationalOp>> AlgebrizeGraphAllNodesScan();
++  // Scans every node of the current graph as a node of `element_type`.
++  absl::StatusOr<std::unique_ptr<RelationalOp>> AlgebrizeGraphAllNodesScan(
++      const GraphElementType* element_type);
+   absl::StatusOr<std::unique_ptr<RelationalOp>> AlgebrizeGraphNodeScan(
+       const ResolvedGraphElementScan* element_scan,
+       std::vector<FilterConjunctInfo*>* active_conjuncts) {
+diff --git a/googlesql/reference_impl/algebrizer_graph.cc b/googlesql/reference_impl/algebrizer_graph.cc
+--- a/googlesql/reference_impl/algebrizer_graph.cc
++++ b/googlesql/reference_impl/algebrizer_graph.cc
+@@ -788,9 +788,15 @@
+           path_type, cost_type, std::move(path_prefix_info));
+     }
+   }
+-  // Create a dummy scan for iterating all nodes in the graph.
+-  GOOGLESQL_ASSIGN_OR_RETURN(std::unique_ptr<RelationalOp> starting_node_op,
+-                   AlgebrizeGraphAllNodesScan());
++  // Create a dummy scan for iterating all nodes in the graph. The nodes take
++  // the head column's type: they become the head (and, for zero iterations,
++  // the tail) of the quantified path, and are later cast to types that the
++  // analyzer derived from the head type.
++  GOOGLESQL_RET_CHECK(quantified_path_scan->head().type()->IsGraphElement());
++  GOOGLESQL_ASSIGN_OR_RETURN(
++      std::unique_ptr<RelationalOp> starting_node_op,
++      AlgebrizeGraphAllNodesScan(
++          quantified_path_scan->head().type()->AsGraphElement()));
+   return QuantifiedGraphPathOp::Create(
+       std::move(starting_node_op), std::move(path_primary_op),
+       std::move(variables), std::move(lower_bound), std::move(upper_bound),
+@@ -967,33 +973,13 @@
+ }
+ 
+ absl::StatusOr<std::unique_ptr<RelationalOp>>
+-Algebrizer::AlgebrizeGraphAllNodesScan() {
++Algebrizer::AlgebrizeGraphAllNodesScan(
++    const GraphElementType* element_type) {
+   GOOGLESQL_RET_CHECK(!property_graph_stack_.empty());
++  GOOGLESQL_RET_CHECK(element_type != nullptr && element_type->IsNode());
+   const PropertyGraph* property_graph = property_graph_stack_.top();
+-  // Create a supertype covering all properties.
+   absl::flat_hash_set<const GraphNodeTable*> all_node_tables;
+   GOOGLESQL_RETURN_IF_ERROR(property_graph->GetNodeTables(all_node_tables));
+-  bool has_dynamic_property =
+-      absl::c_any_of(all_node_tables, [](const GraphNodeTable* node_table) {
+-        return node_table->HasDynamicProperties();
+-      });
+-  std::vector<GraphElementType::PropertyType> property_types;
+-  absl::flat_hash_set<const GraphPropertyDeclaration*> prop_declarations;
+-  GOOGLESQL_RETURN_IF_ERROR(property_graph->GetPropertyDeclarations(prop_declarations));
+-  for (const GraphPropertyDeclaration* prop_declaration : prop_declarations) {
+-    property_types.push_back(GraphElementType::PropertyType{
+-        prop_declaration->Name(), prop_declaration->Type()});
+-  }
+-  const GraphElementType* element_type;
+-  if (has_dynamic_property) {
+-    GOOGLESQL_RETURN_IF_ERROR(type_factory_->MakeDynamicGraphElementType(
+-        property_graph->NamePath(), GraphElementType::kNode,
+-        std::move(property_types), &element_type));
+-  } else {
+-    GOOGLESQL_RETURN_IF_ERROR(type_factory_->MakeGraphElementType(
+-        property_graph->NamePath(), GraphElementType::kNode,
+-        std::move(property_types), &element_type));
+-  }
+ 
+   GOOGLESQL_RET_CHECK(!all_node_tables.empty());
+   std::vector<const GraphNodeTable*> sorted_node_tables(all_node_tables.begin(),
 diff --git a/googlesql/reference_impl/operator.h b/googlesql/reference_impl/operator.h
 index a432666c..6b17e767 100644
 --- a/googlesql/reference_impl/operator.h
