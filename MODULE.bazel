@@ -235,8 +235,10 @@ single_version_override(
 bazel_dep(name = "googlesql", version = "2026.11.3", repo_name = "com_google_googlesql")
 archive_override(
     module_name = "googlesql",
-    # googlesql_fork.patch holds our own emulator commits: chained-MATCH inner joins and indexed
-    # graph path extension.
+    # googlesql_fork.patch holds our own emulator commits: chained-MATCH inner joins, indexed
+    # graph path extension, and the starting nodes of a quantified graph path
+    # with a lower bound of 0 typed as the path's head column, so casting them to
+    # the path type cannot fail.
     # Patches applied:
     # - Give visibility to GoogleSQL's base library to reuse some utilities
     integrity = "sha256-wxhgW6m3cWW2jWP1JSIYhDPF9wxyvYmy8jv5ev2tKac=",
