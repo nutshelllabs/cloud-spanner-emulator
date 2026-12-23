@@ -1,5 +1,5 @@
 diff --git a/googlesql/reference_impl/algebrizer.h b/googlesql/reference_impl/algebrizer.h
-index d59f8f1c..4b54c39b 100644
+index d59f8f1c..67818e0e 100644
 --- a/googlesql/reference_impl/algebrizer.h
 +++ b/googlesql/reference_impl/algebrizer.h
 @@ -765,7 +765,9 @@ class Algebrizer {
@@ -13,10 +13,50 @@ index d59f8f1c..4b54c39b 100644
    absl::StatusOr<std::unique_ptr<RelationalOp>> AlgebrizeGraphNodeScan(
        const ResolvedGraphElementScan* element_scan,
        std::vector<FilterConjunctInfo*>* active_conjuncts) {
+@@ -791,7 +793,18 @@ class Algebrizer {
+   absl::StatusOr<std::unique_ptr<RelationalOp>> AlgebrizeGraphElementTableScan(
+       VariableId element_variable_id,
+       const GraphElementType* graph_element_type,
+-      const GraphElementTable* graph_element_table);
++      const GraphElementTable* graph_element_table,
++      std::vector<std::unique_ptr<ColumnFilterArg>> and_filters = {});
++
++  // If 'conjunct_info' compares a property of 'element_column' that is a plain
++  // column of 'element_table' with literals or parameters, appends it to
++  // 'and_filters'. Other expressions could fail to evaluate on a scan that
++  // reads no rows.
++  absl::Status TryAlgebrizeGraphConjunctAsColumnFilterArgs(
++      const ResolvedColumn& element_column,
++      const GraphElementTable& element_table,
++      const FilterConjunctInfo& conjunct_info,
++      std::vector<std::unique_ptr<ColumnFilterArg>>& and_filters);
+ 
+   // Algebrizes the <node_reference> from <edge_table> and returns the output
+   // relational op as the result. <node_reference_vars> outputs the node columns
 diff --git a/googlesql/reference_impl/algebrizer_graph.cc b/googlesql/reference_impl/algebrizer_graph.cc
-index 9a3449a7..098f0640 100644
+index 9a3449a7..04a9257f 100644
 --- a/googlesql/reference_impl/algebrizer_graph.cc
 +++ b/googlesql/reference_impl/algebrizer_graph.cc
+@@ -213,8 +213,8 @@ absl::StatusOr<std::unique_ptr<RelationalOp>> CreateGraphElementTableScan(
+     const GraphElementTable& element_table, VariableGenerator& variable_gen,
+     const AlgebrizerOptions& algebrizer_options,
+     const LanguageOptions& language_options, TypeFactory& type_factory,
+-    absl::flat_hash_map<const Column*, VariableId>&
+-        output_variables_by_column) {
++    absl::flat_hash_map<const Column*, VariableId>& output_variables_by_column,
++    std::vector<std::unique_ptr<ColumnFilterArg>> and_filters = {}) {
+   GOOGLESQL_RET_CHECK(element_table.GetTable() != nullptr);
+   const Table& base_table = *element_table.GetTable();
+   // Make a new variable for each column.
+@@ -268,7 +268,7 @@ absl::StatusOr<std::unique_ptr<RelationalOp>> CreateGraphElementTableScan(
+     GOOGLESQL_ASSIGN_OR_RETURN(scan_op,
+                      EvaluatorTableScanOp::Create(
+                          &base_table, table_name, table_column_list, variables,
+-                         /*and_filters=*/{}, /*read_time=*/nullptr));
++                         std::move(and_filters), /*read_time=*/nullptr));
+   }
+ 
+   return FilterOutRowsWithNullValuedPks(&element_table, std::move(scan_op),
 @@ -591,6 +591,49 @@ Algebrizer::AlgebrizeGraphLinearScan(
    return child_op;
  }
@@ -153,6 +193,181 @@ index 9a3449a7..098f0640 100644
  
    GOOGLESQL_RET_CHECK(!all_node_tables.empty());
    std::vector<const GraphNodeTable*> sorted_node_tables(all_node_tables.begin(),
+@@ -1020,13 +1064,33 @@ Algebrizer::AlgebrizeGraphElementScan(
+       column_to_variable_->AssignNewVariableToColumn(
+           element_scan->column_list(0));
+ 
++  std::vector<std::unique_ptr<FilterConjunctInfo>> element_conjuncts;
++  std::vector<const FilterConjunctInfo*> filter_conjuncts;
++  if (algebrizer_options_.push_down_filters) {
++    if (element_scan->filter_expr() != nullptr) {
++      GOOGLESQL_RETURN_IF_ERROR(
++          AddFilterConjunctsTo(element_scan->filter_expr(), &element_conjuncts));
++    }
++    for (const auto& conjunct_info : element_conjuncts) {
++      filter_conjuncts.push_back(conjunct_info.get());
++    }
++    absl::c_copy(*active_conjuncts, std::back_inserter(filter_conjuncts));
++  }
++
+   std::vector<UnionAllOp::Input> union_members;
+   union_members.reserve(element_scan->target_element_table_list_size());
+   for (const GraphElementTable* element_table :
+        element_scan->target_element_table_list()) {
+-    GOOGLESQL_ASSIGN_OR_RETURN(std::unique_ptr<RelationalOp> relational_op,
+-                     AlgebrizeGraphElementTableScan(
+-                         element_variable, element_type, element_table));
++    std::vector<std::unique_ptr<ColumnFilterArg>> and_filters;
++    for (const FilterConjunctInfo* conjunct_info : filter_conjuncts) {
++      GOOGLESQL_RETURN_IF_ERROR(TryAlgebrizeGraphConjunctAsColumnFilterArgs(
++          element_scan->column_list(0), *element_table, *conjunct_info,
++          and_filters));
++    }
++    GOOGLESQL_ASSIGN_OR_RETURN(
++        std::unique_ptr<RelationalOp> relational_op,
++        AlgebrizeGraphElementTableScan(element_variable, element_type,
++                                       element_table, std::move(and_filters)));
+     if (element_table->HasDynamicLabel()) {
+       // For element table that had dynamic label, we will need to have extra
+       // runtime filtering on label expr.
+@@ -1092,6 +1156,107 @@ Algebrizer::AlgebrizeGraphElementScan(
+   return relational_op;
+ }
+ 
++absl::Status Algebrizer::TryAlgebrizeGraphConjunctAsColumnFilterArgs(
++    const ResolvedColumn& element_column,
++    const GraphElementTable& element_table,
++    const FilterConjunctInfo& conjunct_info,
++    std::vector<std::unique_ptr<ColumnFilterArg>>& and_filters) {
++  if (!conjunct_info.is_non_volatile ||
++      conjunct_info.kind == FilterConjunctInfo::kOther) {
++    return absl::OkStatus();
++  }
++
++  auto find_column_idx =
++      [&](const ResolvedExpr* expr) -> absl::StatusOr<std::optional<int>> {
++    if (!expr->Is<ResolvedGraphGetElementProperty>()) return std::nullopt;
++    const auto* get_property = expr->GetAs<ResolvedGraphGetElementProperty>();
++    if (get_property->property() == nullptr ||
++        !get_property->expr()->Is<ResolvedColumnRef>() ||
++        get_property->expr()->GetAs<ResolvedColumnRef>()->column() !=
++            element_column) {
++      return std::nullopt;
++    }
++    const GraphPropertyDefinition* definition;
++    const absl::Status status = element_table.FindPropertyDefinitionByName(
++        get_property->property()->Name(), definition);
++    if (absl::IsNotFound(status)) return std::nullopt;
++    GOOGLESQL_RETURN_IF_ERROR(status);
++    GOOGLESQL_ASSIGN_OR_RETURN(const ResolvedExpr* value_expr,
++                     definition->GetValueExpression());
++    if (!value_expr->Is<ResolvedCatalogColumnRef>()) return std::nullopt;
++    const Column* column =
++        value_expr->GetAs<ResolvedCatalogColumnRef>()->column();
++    const Table& table = *element_table.GetTable();
++    for (int i = 0; i < table.NumColumns(); ++i) {
++      if (table.GetColumn(i) == column) return i;
++    }
++    return std::nullopt;
++  };
++  auto is_literal_or_parameter = [](const ResolvedExpr* expr) {
++    return expr->Is<ResolvedLiteral>() || expr->Is<ResolvedParameter>();
++  };
++
++  FilterConjunctInfo::Kind kind = conjunct_info.kind;
++  std::vector<const ResolvedExpr*> arguments = conjunct_info.arguments;
++  GOOGLESQL_RET_CHECK_GE(arguments.size(), 2);
++  if (is_literal_or_parameter(arguments[0]) &&
++      (kind == FilterConjunctInfo::kEquals || kind == FilterConjunctInfo::kLE ||
++       kind == FilterConjunctInfo::kGE)) {
++    std::swap(arguments[0], arguments[1]);
++    if (kind == FilterConjunctInfo::kLE) {
++      kind = FilterConjunctInfo::kGE;
++    } else if (kind == FilterConjunctInfo::kGE) {
++      kind = FilterConjunctInfo::kLE;
++    }
++  }
++  GOOGLESQL_ASSIGN_OR_RETURN(const std::optional<int> column_idx,
++                   find_column_idx(arguments[0]));
++  if (!column_idx.has_value()) return absl::OkStatus();
++
++  std::vector<std::unique_ptr<ValueExpr>> values;
++  for (int i = 1; i < arguments.size(); ++i) {
++    if (!is_literal_or_parameter(arguments[i])) return absl::OkStatus();
++    GOOGLESQL_ASSIGN_OR_RETURN(values.emplace_back(),
++                     AlgebrizeExpression(arguments[i]));
++  }
++
++  auto add_bound = [&](HalfUnboundedColumnFilterArg::Kind bound_kind,
++                       std::unique_ptr<ValueExpr> value) -> absl::Status {
++    GOOGLESQL_ASSIGN_OR_RETURN(and_filters.emplace_back(),
++                     HalfUnboundedColumnFilterArg::Create(
++                         VariableId(), *column_idx, bound_kind,
++                         std::move(value)));
++    return absl::OkStatus();
++  };
++  switch (kind) {
++    case FilterConjunctInfo::kEquals: {
++      GOOGLESQL_ASSIGN_OR_RETURN(and_filters.emplace_back(),
++                       InListColumnFilterArg::Create(VariableId(), *column_idx,
++                                                     std::move(values)));
++      return absl::OkStatus();
++    }
++    case FilterConjunctInfo::kInArray: {
++      GOOGLESQL_RET_CHECK_EQ(values.size(), 1);
++      GOOGLESQL_ASSIGN_OR_RETURN(and_filters.emplace_back(),
++                       InArrayColumnFilterArg::Create(
++                           VariableId(), *column_idx, std::move(values[0])));
++      return absl::OkStatus();
++    }
++    case FilterConjunctInfo::kLE:
++      return add_bound(HalfUnboundedColumnFilterArg::kLE, std::move(values[0]));
++    case FilterConjunctInfo::kGE:
++      return add_bound(HalfUnboundedColumnFilterArg::kGE, std::move(values[0]));
++    case FilterConjunctInfo::kBetween: {
++      GOOGLESQL_RET_CHECK_EQ(values.size(), 2);
++      GOOGLESQL_RETURN_IF_ERROR(
++          add_bound(HalfUnboundedColumnFilterArg::kGE, std::move(values[0])));
++      return add_bound(HalfUnboundedColumnFilterArg::kLE, std::move(values[1]));
++    }
++    case FilterConjunctInfo::kOther:
++      return absl::OkStatus();
++  }
++}
++
+ absl::Status Algebrizer::AlgebrizeExpressionList(
+     absl::Span<const std::unique_ptr<const ResolvedExpr>> expr_list,
+     std::vector<std::unique_ptr<ValueExpr>>& output_value_list) {
+@@ -1209,7 +1374,8 @@ Algebrizer::AlgebrizeGraphGetElementProperty(
+ absl::StatusOr<std::unique_ptr<RelationalOp>>
+ Algebrizer::AlgebrizeGraphElementTableScan(
+     VariableId element_variable_id, const GraphElementType* element_type,
+-    const GraphElementTable* element_table) {
++    const GraphElementTable* element_table,
++    std::vector<std::unique_ptr<ColumnFilterArg>> and_filters) {
+   absl::Cleanup catalog_column_ref_var_cleaner = [this]() {
+     catalog_column_ref_variables_.reset();
+   };
+@@ -1223,7 +1389,8 @@ Algebrizer::AlgebrizeGraphElementTableScan(
+         std::unique_ptr<RelationalOp> base_node_table,
+         CreateGraphElementTableScan(
+             *element_table, *variable_gen_, algebrizer_options_,
+-            language_options_, *type_factory_, *catalog_column_ref_variables_));
++            language_options_, *type_factory_, *catalog_column_ref_variables_,
++            std::move(and_filters)));
+     return ComputeGraphElements(element_variable_id, std::move(base_node_table),
+                                 element_table, element_type);
+   }
+@@ -1247,7 +1414,8 @@ Algebrizer::AlgebrizeGraphElementTableScan(
+       std::unique_ptr<RelationalOp> edge_scan,
+       CreateGraphElementTableScan(
+           *edge_table, *variable_gen_, algebrizer_options_, language_options_,
+-          *type_factory_, *catalog_column_ref_variables_));
++          *type_factory_, *catalog_column_ref_variables_,
++          std::move(and_filters)));
+ 
+   absl::flat_hash_map<const Column*, VariableId> source_node_variables,
+       dest_node_variables;
 diff --git a/googlesql/reference_impl/relational_op.cc b/googlesql/reference_impl/relational_op.cc
 index 83d466fe..4702ca2b 100644
 --- a/googlesql/reference_impl/relational_op.cc

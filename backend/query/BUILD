@@ -700,6 +700,7 @@ cc_test(
         "@com_google_absl//absl/flags:reflection",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/time",
         "@com_google_googlesql//googlesql/base/testing:status_matchers",
         "@com_google_googlesql//googlesql/public:evaluator_table_iterator",
         "@com_google_googlesql//googlesql/public:type",

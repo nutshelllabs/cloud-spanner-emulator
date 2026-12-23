@@ -33,12 +33,14 @@
 #include "absl/flags/reflection.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/time/time.h"
 #include "backend/access/read.h"
 #include "backend/datamodel/key.h"
 #include "backend/datamodel/key_range.h"
 #include "backend/datamodel/key_set.h"
 #include "backend/query/catalog.h"
 #include "backend/query/queryable_column.h"
+#include "backend/schema/catalog/change_stream.h"
 #include "backend/schema/catalog/schema.h"
 #include "backend/schema/catalog/table.h"
 #include "common/config.h"
@@ -135,6 +137,8 @@ class KeySetRecordingRowReader : public RowReader {
   absl::Status Read(const ReadArg& read_arg,
                     std::unique_ptr<RowCursor>* cursor) override {
     key_set_read_ = read_arg.key_set.DebugString();
+    index_reads_.push_back(
+        read_arg.index.empty() ? "" : read_arg.index + ": " + key_set_read_);
     *cursor = std::make_unique<test::TestRowCursor>(
         std::vector<std::string>{}, std::vector<const googlesql::Type*>{},
         std::vector<std::vector<googlesql::Value>>{});
@@ -143,7 +147,11 @@ class KeySetRecordingRowReader : public RowReader {
 
   const std::string& key_set_read() const { return key_set_read_; }
 
+  // One entry per read, empty for a read of the table itself.
+  const std::vector<std::string>& index_reads() const { return index_reads_; }
+
  private:
+  std::vector<std::string> index_reads_;
   std::string key_set_read_;
 };
 
@@ -200,6 +208,19 @@ class QueryableTableKeyFilterTest : public testing::Test {
     return key_set.DebugString();
   }
 
+  static std::unique_ptr<googlesql::ColumnFilter> Between(
+      googlesql::Value lower, googlesql::Value upper) {
+    return std::make_unique<googlesql::ColumnFilter>(lower, upper);
+  }
+
+  // Every key from the ones starting with 'first' to the ones starting with
+  // 'last', in key order.
+  static std::string FromTo(std::vector<googlesql::Value> first,
+                            std::vector<googlesql::Value> last) {
+    return KeySet(KeyRange::ClosedOpen(Key(first), Key(last).ToPrefixLimit()))
+        .DebugString();
+  }
+
   void SetUp() override {
     GOOGLESQL_ASSERT_OK_AND_ASSIGN(schema_, test::CreateSchemaFromDDL(
                                       std::vector<std::string>{
@@ -211,7 +232,19 @@ class QueryableTableKeyFilterTest : public testing::Test {
                                           R"(CREATE TABLE measurements (
                 reading FLOAT64 NOT NULL,
                 id INT64 NOT NULL,
-              ) PRIMARY KEY (reading, id))"},
+              ) PRIMARY KEY (reading, id))",
+                                          R"(CREATE CHANGE STREAM tenant_stream
+                FOR tenant_rows)",
+                                          R"(CREATE TABLE scoped_rows (
+                id INT64 NOT NULL,
+                scope STRING(36),
+                kind STRING(MAX),
+                parent INT64,
+              ) PRIMARY KEY (id))",
+                                          R"(CREATE INDEX scoped_by_kind
+                ON scoped_rows (scope, kind, id))",
+                                          R"(CREATE NULL_FILTERED INDEX
+                scoped_by_parent ON scoped_rows (parent, scope))"},
                                       &type_factory_));
   }
 
@@ -262,13 +295,72 @@ TEST_F(QueryableTableKeyFilterTest, AFilterPastAnUnfilteredKeyColumnIsNotUsed) {
             KeySet::All().DebugString());
 }
 
-TEST_F(QueryableTableKeyFilterTest, ARangeFilterIsNotUsed) {
+TEST_F(QueryableTableKeyFilterTest, ARangeOnTheLeadingKeyColumnReadsIt) {
   ColumnFilters filters;
-  filters[0] = std::make_unique<googlesql::ColumnFilter>(
-      googlesql::values::String("a"), googlesql::values::String("b"));
+  filters[0] =
+      Between(googlesql::values::String("a"), googlesql::values::String("b"));
+  filters[1] = In({googlesql::values::Int64(1)});
 
   EXPECT_EQ(KeySetRead({kTenant, kId, kNote}, std::move(filters)),
-            KeySet::All().DebugString());
+            FromTo({googlesql::values::String("a")},
+                   {googlesql::values::String("b")}));
+}
+
+TEST_F(QueryableTableKeyFilterTest, ARangeOnADescendingColumnIsReadBackwards) {
+  ColumnFilters filters;
+  filters[0] = In({googlesql::values::String("acme")});
+  filters[1] =
+      Between(googlesql::values::Int64(1), googlesql::values::Int64(5));
+
+  EXPECT_EQ(
+      KeySetRead({kTenant, kId, kNote}, std::move(filters)),
+      FromTo({googlesql::values::String("acme"), googlesql::values::Int64(5)},
+             {googlesql::values::String("acme"), googlesql::values::Int64(1)}));
+}
+
+TEST_F(QueryableTableKeyFilterTest, AnOpenRangeReadsToTheEndOfThePrefix) {
+  ColumnFilters at_least;
+  at_least[0] = In({googlesql::values::String("acme")});
+  at_least[1] = Between(googlesql::values::Int64(3), googlesql::Value());
+  EXPECT_EQ(
+      KeySetRead({kTenant, kId, kNote}, std::move(at_least)),
+      FromTo({googlesql::values::String("acme")},
+             {googlesql::values::String("acme"), googlesql::values::Int64(3)}));
+
+  ColumnFilters at_most;
+  at_most[0] = In({googlesql::values::String("acme")});
+  at_most[1] = Between(googlesql::Value(), googlesql::values::Int64(3));
+  EXPECT_EQ(
+      KeySetRead({kTenant, kId, kNote}, std::move(at_most)),
+      FromTo({googlesql::values::String("acme"), googlesql::values::Int64(3)},
+             {googlesql::values::String("acme")}));
+}
+
+TEST_F(QueryableTableKeyFilterTest, ARangeOfAnotherTypeIsNotUsed) {
+  ColumnFilters filters;
+  filters[0] = In({googlesql::values::String("acme")});
+  filters[1] =
+      Between(googlesql::values::Uint64(1), googlesql::values::Uint64(5));
+
+  EXPECT_EQ(KeySetRead({kTenant, kId, kNote}, std::move(filters)),
+            Prefixes({{googlesql::values::String("acme")}}));
+}
+
+TEST_F(QueryableTableKeyFilterTest, AChangeStreamPollReadsItsTimeWindow) {
+  const ChangeStream* stream = schema_->FindChangeStream("tenant_stream");
+  ASSERT_NE(stream, nullptr);
+  QueryableTable table{stream->change_stream_data_table(), &reader_};
+  const googlesql::Value token = googlesql::values::String("token");
+  const googlesql::Value start =
+      googlesql::values::Timestamp(absl::FromUnixSeconds(10));
+  const googlesql::Value end =
+      googlesql::values::Timestamp(absl::FromUnixSeconds(11));
+  ColumnFilters filters;
+  filters[0] = In({token});
+  filters[1] = Between(start, end);
+
+  EXPECT_EQ(KeySetReadFrom(table, {0, 1, 2, 3}, std::move(filters)),
+            FromTo({token, start}, {token, end}));
 }
 
 TEST_F(QueryableTableKeyFilterTest, AListOfAnotherTypeThanTheColumnIsNotUsed) {
@@ -333,6 +425,49 @@ TEST_F(QueryableTableKeyFilterTest, NoFilterIsUsedWhenPushdownIsDisabled) {
 
   EXPECT_EQ(KeySetRead({kTenant, kId, kNote}, std::move(filters)),
             KeySet::All().DebugString());
+}
+
+TEST_F(QueryableTableKeyFilterTest, FiltersOnIndexColumnsReadTheIndexFirst) {
+  QueryableTable table{schema_->FindTable("scoped_rows"), &reader_};
+  const googlesql::Value scope = googlesql::values::String("s");
+  const googlesql::Value kind = googlesql::values::String("k");
+  ColumnFilters filters;
+  filters[1] = In({scope});
+  filters[2] = In({kind});
+
+  KeySetReadFrom(table, {0, 1, 2, 3}, std::move(filters));
+  EXPECT_THAT(reader_.index_reads(),
+              ElementsAre("scoped_by_kind: " + Prefixes({{scope, kind}}), ""));
+}
+
+TEST_F(QueryableTableKeyFilterTest, ThePrimaryKeyIsPreferredToAnEqualIndex) {
+  QueryableTable table{schema_->FindTable("scoped_rows"), &reader_};
+  ColumnFilters filters;
+  filters[0] = In({googlesql::values::Int64(1)});
+  filters[1] = In({googlesql::values::String("s")});
+
+  EXPECT_EQ(KeySetReadFrom(table, {0, 1, 2, 3}, std::move(filters)),
+            Prefixes({{googlesql::values::Int64(1)}}));
+  EXPECT_THAT(reader_.index_reads(), ElementsAre(""));
+}
+
+TEST_F(QueryableTableKeyFilterTest, ANullFilteredIndexNeedsItsColumnsFiltered) {
+  QueryableTable table{schema_->FindTable("scoped_rows"), &reader_};
+  const googlesql::Value parent = googlesql::values::Int64(7);
+  const googlesql::Value scope = googlesql::values::String("s");
+  ColumnFilters parent_only;
+  parent_only[3] = In({parent});
+  EXPECT_EQ(KeySetReadFrom(table, {0, 1, 2, 3}, std::move(parent_only)),
+            KeySet::All().DebugString());
+  EXPECT_THAT(reader_.index_reads(), ElementsAre(""));
+
+  ColumnFilters both;
+  both[1] = In({scope});
+  both[3] = In({parent});
+  KeySetReadFrom(table, {0, 1, 2, 3}, std::move(both));
+  EXPECT_THAT(
+      reader_.index_reads(),
+      ElementsAre("", "scoped_by_parent: " + Prefixes({{parent, scope}}), ""));
 }
 
 // A PostgreSQL queue table has a googlesql column more than its backend table,

@@ -55,6 +55,7 @@
 #include "backend/query/queue/queue_query_manager.h"
 #include "backend/schema/catalog/column.h"
 #include "backend/schema/catalog/foreign_key.h"
+#include "backend/schema/catalog/index.h"
 #include "backend/schema/catalog/schema.h"
 #include "backend/schema/catalog/table.h"
 #include "backend/schema/catalog/versioned_catalog.h"
@@ -286,12 +287,18 @@ absl::Status ReadWriteTransaction::Read(const ReadArg& read_arg,
     GOOGLESQL_ASSIGN_OR_RETURN(const ResolvedReadArg& resolved_read_arg,
                      ResolveReadArg(read_arg, schema_));
 
+    const Table* table_to_lock = nullptr;
+    if (read_arg.lock_indexed_table &&
+        resolved_read_arg.table->owner_index() != nullptr) {
+      table_to_lock = resolved_read_arg.table->owner_index()->indexed_table();
+    }
+
     std::vector<std::unique_ptr<StorageIterator>> iterators;
     for (const auto& key_range : resolved_read_arg.key_ranges) {
       std::unique_ptr<StorageIterator> itr;
       GOOGLESQL_RETURN_IF_ERROR(transaction_store_->Read(
           resolved_read_arg.table, key_range, resolved_read_arg.columns, &itr,
-          read_arg.allow_pending_commit_timestamps));
+          read_arg.allow_pending_commit_timestamps, table_to_lock));
       iterators.push_back(std::move(itr));
     }
     *cursor = std::make_unique<StorageIteratorRowCursor>(

@@ -101,10 +101,13 @@ class TransactionStore {
   //
   // Boolean flag allow_pending_commit_timestamps_in_read can be set to false to
   // disallow returning pending_commit_timestamp values to clients.
+  //
+  // Locks 'table_to_lock' instead of 'table' if it is given.
   absl::Status Read(const Table* table, const KeyRange& key_range,
                     absl::Span<const Column* const> columns,
                     std::unique_ptr<StorageIterator>* storage_itr,
-                    bool allow_pending_commit_timestamps_in_read = true) const;
+                    bool allow_pending_commit_timestamps_in_read = true,
+                    const Table* table_to_lock = nullptr) const;
 
   // Returns true if the column has been written with a pending commit timestamp
   // in this transaction.

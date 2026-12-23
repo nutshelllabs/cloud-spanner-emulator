@@ -122,6 +122,7 @@ absl::Status Index::DeepClone(SchemaGraphEditor* editor,
     // After CanonicalizeDeletion, the cloned node will be marked as deleted.
     if (schema_node->is_deleted()) {
       it = null_filtered_columns_.erase(it);
+      has_lost_null_filter_ = true;
     } else {
       *it = schema_node->As<const Column>();
       ++it;

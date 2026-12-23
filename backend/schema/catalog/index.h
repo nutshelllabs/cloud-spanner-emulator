@@ -108,6 +108,10 @@ class Index : public SchemaNode {
                         null_filtered_columns_.end(), column);
     return it != null_filtered_columns_.end();
   }
+  // Whether a column whose nulls this index leaves out was dropped from it. The
+  // index still misses the rows it left out before.
+  bool has_lost_null_filter() const { return has_lost_null_filter_; }
+
   // Returns true if this is a unique index.
   bool is_unique() const { return is_unique_; }
 
@@ -235,6 +239,8 @@ class Index : public SchemaNode {
   // Columns specified in the WHERE IS NOT NULL clause. References are
   // to the corresponding columns in 'index_data_table_'.
   std::vector<const Column*> null_filtered_columns_;
+
+  bool has_lost_null_filter_ = false;
 
   // The type of the index.
   enum class IndexType { kIndex, kSearchIndex, kVectorIndex, kExpressionIndex };
