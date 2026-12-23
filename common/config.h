@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <string>
 
+#include "absl/flags/declare.h"
+
+ABSL_DECLARE_FLAG(bool, disable_query_key_filter_pushdown);
+
 namespace google {
 namespace spanner {
 namespace emulator {
@@ -45,6 +49,11 @@ bool fault_injection_enabled();
 // this check per query, instead of disabling this check for all the queries at
 // once.
 bool disable_query_null_filtered_index_check();
+
+// If true, a query scan reads every row of a table and leaves all filtering to
+// the query evaluator. By default, equality and IN filters on the leading
+// primary key columns narrow the read to the keys that can match.
+bool disable_query_key_filter_pushdown();
 
 // The probability that the emulator will try to abort the current transaction
 // if a new transaction is requested. A higher value gives higher priority to
