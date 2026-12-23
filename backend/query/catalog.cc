@@ -332,9 +332,14 @@ Catalog::Catalog(
     // supported yet.
     if (SDLObjectName::IsFullyQualifiedName(name)) {
       ABSL_LOG(FATAL) << "PropertyGraph not supported in named schemas. " << name;
-    } else {
-      property_graphs_[graph->Name()] =
-          std::make_unique<QueryablePropertyGraph>(this, type_factory, graph);
+    }
+  }
+  // A graph is built when a query looks it up. No schema change is refused for
+  // breaking a graph, so the first query on each schema builds them all and
+  // fails if one is broken.
+  if (schema->ClaimPropertyGraphCheck()) {
+    for (const auto* graph : schema->property_graphs()) {
+      QueryablePropertyGraph(this, type_factory, graph).CheckDefinitions();
     }
   }
 
@@ -511,6 +516,15 @@ absl::Status Catalog::GetPropertyGraph(std::string_view name,
       it != property_graphs_.end()) {
     graph = it->second.get();
     return absl::OkStatus();
+  }
+  for (const auto* schema_graph : schema_->property_graphs()) {
+    if (absl::EqualsIgnoreCase(schema_graph->Name(), name)) {
+      auto& built_graph = property_graphs_[schema_graph->Name()];
+      built_graph = std::make_unique<QueryablePropertyGraph>(
+          this, type_factory_, schema_graph);
+      graph = built_graph.get();
+      return absl::OkStatus();
+    }
   }
   return error::PropertyGraphNotFound(name);
 }

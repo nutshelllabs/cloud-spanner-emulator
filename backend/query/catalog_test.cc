@@ -298,6 +298,41 @@ TEST_F(CatalogTest, FindViewTable) {
   EXPECT_EQ(view->FindColumnByName("view_col"), view_col);
 }
 
+std::vector<std::string> PeopleGraphStatements() {
+  return {
+      "CREATE TABLE Person (Id INT64 NOT NULL, Name STRING(MAX)) "
+      "PRIMARY KEY (Id)",
+      "CREATE TABLE Knows (Id INT64 NOT NULL, ToId INT64 NOT NULL) "
+      "PRIMARY KEY (Id, ToId)",
+      "CREATE PROPERTY GRAPH People NODE TABLES (Person) EDGE TABLES (Knows "
+      "SOURCE KEY (Id) REFERENCES Person (Id) "
+      "DESTINATION KEY (ToId) REFERENCES Person (Id))",
+  };
+}
+
+TEST_F(CatalogTest, APropertyGraphIsBuiltOnceAndFoundInAnyCase) {
+  MakeCatalog(PeopleGraphStatements());
+  const googlesql::PropertyGraph* graph = nullptr;
+  GOOGLESQL_ASSERT_OK(catalog().FindPropertyGraph({"People"}, graph));
+  ASSERT_NE(graph, nullptr);
+  const googlesql::PropertyGraph* same_graph = nullptr;
+  GOOGLESQL_ASSERT_OK(catalog().FindPropertyGraph({"pEOPLE"}, same_graph));
+  EXPECT_EQ(same_graph, graph);
+}
+
+// No schema change is refused for breaking a graph, so the next catalog has to
+// notice, whether or not its query uses the graph.
+TEST_F(CatalogTest, ABrokenPropertyGraphIsFatalToTheNextCatalog) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  std::vector<std::string> column_dropped = PeopleGraphStatements();
+  column_dropped.push_back("ALTER TABLE Person DROP COLUMN Name");
+  EXPECT_DEATH(MakeCatalog(column_dropped), "property definition expression");
+
+  std::vector<std::string> table_dropped = PeopleGraphStatements();
+  table_dropped.push_back("DROP TABLE Knows");
+  EXPECT_DEATH(MakeCatalog(table_dropped), "table not found in catalog");
+}
+
 TEST_F(CatalogTest, FindBuiltInTableValuedFunction) {
   const googlesql::TableValuedFunction* tvf;
   GOOGLESQL_EXPECT_OK(catalog().FindTableValuedFunction({"ML.PREDICT"}, &tvf, {}));

@@ -90,16 +90,19 @@ class QueryableGraphPropertyDefinition
     return wrapped_property_definition_->value_expression_string;
   }
 
+  // Analyzes the expression on first use. Belongs to the catalog of one query
+  // and is not thread-safe.
   absl::StatusOr<const googlesql::ResolvedExpr*> GetValueExpression()
-      const override {
-    return analyzer_output_->resolved_expr();
-  }
+      const override;
 
  private:
+  googlesql::Catalog* const catalog_;
+  googlesql::TypeFactory* const type_factory_;
+  const googlesql::Table* const data_source_table_;
   const googlesql::GraphPropertyDeclaration* property_declaration_;
   const google::spanner::emulator::backend::PropertyGraph::GraphElementTable::
       PropertyDefinition* const wrapped_property_definition_;
-  std::unique_ptr<const googlesql::AnalyzerOutput> analyzer_output_;
+  mutable std::unique_ptr<const googlesql::AnalyzerOutput> analyzer_output_;
 };
 
 class QueryableGraphElementLabel : public googlesql::GraphElementLabel {
@@ -521,6 +524,9 @@ class QueryablePropertyGraph : public googlesql::PropertyGraph {
     }
     return absl::NotFoundError(absl::StrCat("Element table not found: ", name));
   }
+
+  // Fails fatally if a property definition cannot be analyzed.
+  void CheckDefinitions() const;
 
   absl::Status GetNodeTables(
       absl::flat_hash_set<const googlesql::GraphNodeTable*>& output)

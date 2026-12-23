@@ -128,15 +128,23 @@ QueryableGraphPropertyDefinition::QueryableGraphPropertyDefinition(
     const googlesql::GraphPropertyDeclaration* property_declaration,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable::
         PropertyDefinition* wrapped_property_definition)
-    : property_declaration_(property_declaration),
-      wrapped_property_definition_(wrapped_property_definition) {
+    : catalog_(catalog),
+      type_factory_(type_factory),
+      data_source_table_(data_source_table),
+      property_declaration_(property_declaration),
+      wrapped_property_definition_(wrapped_property_definition) {}
+
+absl::StatusOr<const googlesql::ResolvedExpr*>
+QueryableGraphPropertyDefinition::GetValueExpression() const {
+  if (analyzer_output_ != nullptr) {
+    return analyzer_output_->resolved_expr();
+  }
   googlesql::AnalyzerOptions analyzer_options =
       MakeGoogleSqlAnalyzerOptions(kDefaultTimeZone);
   // Setup a callback for GoogleSQL's resolver to be able to map the property
   // definition expression back to existing columns in the catalog.
   googlesql::AnalyzerOptions local_options = analyzer_options;
-  std::unique_ptr<const googlesql::AnalyzerOutput> analyzer_output;
-  ConfigureCatalogColumnCallBack(data_source_table, local_options);
+  ConfigureCatalogColumnCallBack(data_source_table_, local_options);
 
   // b/307318516: As we re-analyze each property definition expression below,
   // its parse locations are unlikely to be accurate. This could cause issues
@@ -147,12 +155,33 @@ QueryableGraphPropertyDefinition::QueryableGraphPropertyDefinition(
       googlesql::ParseLocationRecordType::PARSE_LOCATION_RECORD_NONE);
   // Analyze the expression and store the resulting ResolvedExpr in the
   // catalog.
-  absl::Status analyze_status = googlesql::AnalyzeExpressionForAssignmentToType(
-      wrapped_property_definition->value_expression_string, local_options,
-      catalog, type_factory, property_declaration->Type(), &analyzer_output_);
-  if (!analyze_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to analyze property definition expression: "
-               << wrapped_property_definition->value_expression_string;
+  GOOGLESQL_RETURN_IF_ERROR(googlesql::AnalyzeExpressionForAssignmentToType(
+      wrapped_property_definition_->value_expression_string, local_options,
+      catalog_, type_factory_, property_declaration_->Type(),
+      &analyzer_output_));
+  return analyzer_output_->resolved_expr();
+}
+
+void QueryablePropertyGraph::CheckDefinitions() const {
+  std::vector<const googlesql::GraphElementTable*> element_tables;
+  absl::flat_hash_set<const googlesql::GraphNodeTable*> node_tables;
+  absl::flat_hash_set<const googlesql::GraphEdgeTable*> edge_tables;
+  ABSL_CHECK_OK(GetNodeTables(node_tables));  // Crash OK
+  ABSL_CHECK_OK(GetEdgeTables(edge_tables));  // Crash OK
+  element_tables.insert(element_tables.end(), node_tables.begin(),
+                        node_tables.end());
+  element_tables.insert(element_tables.end(), edge_tables.begin(),
+                        edge_tables.end());
+  for (const googlesql::GraphElementTable* element_table : element_tables) {
+    absl::flat_hash_set<const googlesql::GraphPropertyDefinition*> definitions;
+    ABSL_CHECK_OK(
+        element_table->GetPropertyDefinitions(definitions));  // Crash OK
+    for (const googlesql::GraphPropertyDefinition* definition : definitions) {
+      if (!definition->GetValueExpression().ok()) {
+        ABSL_LOG(FATAL) << "Failed to analyze property definition expression: "
+                   << definition->expression_sql();
+      }
+    }
   }
 }
 
