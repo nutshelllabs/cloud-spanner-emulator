@@ -17,6 +17,7 @@
 #ifndef THIRD_PARTY_CLOUD_SPANNER_EMULATOR_BACKEND_SCHEMA_CATALOG_SCHEMA_H_
 #define THIRD_PARTY_CLOUD_SPANNER_EMULATOR_BACKEND_SCHEMA_CATALOG_SCHEMA_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -207,6 +208,11 @@ class Schema {
   absl::Span<const Model* const> models() const { return models_; }
 
   // List all the user-visible property graphs in this schema.
+  // Returns true once per schema, to the first caller.
+  bool ClaimPropertyGraphCheck() const {
+    return !property_graphs_checked_.exchange(true);
+  }
+
   absl::Span<const PropertyGraph* const> property_graphs() const {
     return property_graphs_;
   }
@@ -291,6 +297,8 @@ class Schema {
   }
 
  private:
+  mutable std::atomic<bool> property_graphs_checked_ = false;
+
   // Tries to find the managed index from the non-fingerprint part of the
   // index name.
   const Index* FindManagedIndex(const std::string& index_name) const;

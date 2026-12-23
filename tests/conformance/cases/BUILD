@@ -72,6 +72,7 @@ cc_library(
         "pg_synonyms.cc",
         "pg_views_test.cc",
         "primary_keys.cc",
+        "property_graph_schema_changes.cc",
         "query.cc",
         "query_hints.cc",
         "query_modes.cc",
