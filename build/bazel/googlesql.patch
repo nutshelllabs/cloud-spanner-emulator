@@ -975,3 +975,18 @@ index 46eed58..bdf01f6 100644
  
    for (const std::unique_ptr<TupleData>& tuple : tuples) {
      // It is expensive to call this for every row, but this code is only used
+diff --git a/googlesql/reference_impl/evaluation.cc b/googlesql/reference_impl/evaluation.cc
+index 55abae0f..a85ec0b9 100644
+--- a/googlesql/reference_impl/evaluation.cc
++++ b/googlesql/reference_impl/evaluation.cc
+@@ -157,7 +157,9 @@ absl::Status EvaluationContext::VerifyNotAborted() const {
+   if (cancelled_) {
+     return googlesql_base::CancelledErrorBuilder() << "The statement has been cancelled";
+   }
+-  if (clock_->TimeNow() > statement_eval_deadline_) {
++  // Reading the time is most of the cost of this function.
++  if (statement_eval_deadline_ != absl::InfiniteFuture() &&
++      clock_->TimeNow() > statement_eval_deadline_) {
+     return googlesql_base::ResourceExhaustedErrorBuilder()
+            << "The statement has been aborted because the statement deadline ("
+            << absl::FormatTime(statement_eval_deadline_, absl::UTCTimeZone())
