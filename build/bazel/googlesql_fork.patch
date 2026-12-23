@@ -368,6 +368,21 @@ index 9a3449a7..04a9257f 100644
  
    absl::flat_hash_map<const Column*, VariableId> source_node_variables,
        dest_node_variables;
+diff --git a/googlesql/reference_impl/evaluation.cc b/googlesql/reference_impl/evaluation.cc
+index 0ed4f82a..50e5f230 100644
+--- a/googlesql/reference_impl/evaluation.cc
++++ b/googlesql/reference_impl/evaluation.cc
+@@ -190,7 +190,9 @@ absl::Status EvaluationContext::VerifyNotAborted() const {
+   if (cancelled_) {
+     return googlesql_base::CancelledErrorBuilder() << "The statement has been cancelled";
+   }
+-  if (clock_->TimeNow() > statement_eval_deadline_) {
++  // Reading the time is most of the cost of this function.
++  if (statement_eval_deadline_ != absl::InfiniteFuture() &&
++      clock_->TimeNow() > statement_eval_deadline_) {
+     return googlesql_base::ResourceExhaustedErrorBuilder()
+            << "The statement has been aborted because the statement deadline ("
+            << absl::FormatTime(statement_eval_deadline_, absl::UTCTimeZone())
 diff --git a/googlesql/reference_impl/operator.h b/googlesql/reference_impl/operator.h
 index ee30b525..2ee0444b 100644
 --- a/googlesql/reference_impl/operator.h
