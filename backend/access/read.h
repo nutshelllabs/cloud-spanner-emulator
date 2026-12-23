@@ -51,6 +51,10 @@ struct ReadArg {
   // If non-empty, key_set below specifies keys from this index, not the table.
   std::string index;
 
+  // Whether a read of 'index' locks the indexed table and not the index, as
+  // scanning that table would.
+  bool lock_indexed_table = false;
+
   // Set of keys to read.
   KeySet key_set;
 

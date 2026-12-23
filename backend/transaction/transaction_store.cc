@@ -240,9 +240,15 @@ absl::Status TransactionStore::Read(
     const Table* table, const KeyRange& key_range,
     absl::Span<const Column* const> columns,
     std::unique_ptr<StorageIterator>* storage_itr,
-    bool allow_pending_commit_timestamps_in_read) const {
+    bool allow_pending_commit_timestamps_in_read,
+    const Table* table_to_lock) const {
   // Acquire locks to prevent another transaction to modify this entity.
-  GOOGLESQL_RETURN_IF_ERROR(AcquireReadLock(table, key_range, columns));
+  if (table_to_lock != nullptr) {
+    GOOGLESQL_RETURN_IF_ERROR(
+        AcquireReadLock(table_to_lock, KeyRange::All(), /*columns=*/{}));
+  } else {
+    GOOGLESQL_RETURN_IF_ERROR(AcquireReadLock(table, key_range, columns));
+  }
 
   // Read rows buffered within transaction store.
   // Table lookup.

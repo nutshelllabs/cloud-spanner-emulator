@@ -358,6 +358,41 @@ TEST_F(FilterPushdownTest, RowsAreFoundAfterAKeyColumnChangesType) {
   }
 }
 
+TEST_F(FilterPushdownTest, AnIndexThatLostItsNullFilterIsNotUsed) {
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE TABLE Sparse (Id INT64 NOT NULL, X INT64, Y INT64) "
+       "PRIMARY KEY (Id)",
+       "CREATE INDEX SparseByX ON Sparse(X) STORING (Y) WHERE Y IS NOT NULL"}));
+  GOOGLESQL_ASSERT_OK(
+      CommitDml({"INSERT INTO Sparse (Id, X, Y) VALUES (1, 7, NULL)"}));
+  const std::string query = "SELECT Id FROM Sparse WHERE X = 7";
+  auto run = [this](const std::string& q) { return Query(q); };
+  EXPECT_EQ(ExpectSameRows(query, run), 1);
+
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"ALTER INDEX SparseByX DROP STORED COLUMN Y"}));
+  EXPECT_EQ(ExpectSameRows(query, run), 1);
+}
+
+TEST_F(FilterPushdownTest, AnotherTransactionsIndexReadDoesNotAbortAQuery) {
+  config::set_abort_current_transaction_probability(0);
+  GOOGLESQL_ASSERT_OK(
+      CommitDml({"INSERT INTO Nodes (Id, Version, Scope, Kind) "
+                 "VALUES (1, 1, 's1', 'k1')"}));
+  Transaction index_reader{Transaction::ReadWriteOptions()};
+  GOOGLESQL_ASSERT_OK(
+      ReadAllWithIndex(index_reader, "Nodes", "NodesByScope", {"Id"}));
+
+  Transaction querying{Transaction::ReadWriteOptions()};
+  EXPECT_EQ(ExpectSameRows("SELECT Id FROM Nodes WHERE Scope = 's1'",
+                           [&](const std::string& q) {
+                             return QueryTransaction(querying, q);
+                           }),
+            1);
+  GOOGLESQL_EXPECT_OK(Rollback(querying));
+  GOOGLESQL_EXPECT_OK(Rollback(index_reader));
+}
+
 }  // namespace
 
 }  // namespace test

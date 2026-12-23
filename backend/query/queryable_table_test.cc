@@ -137,6 +137,8 @@ class KeySetRecordingRowReader : public RowReader {
   absl::Status Read(const ReadArg& read_arg,
                     std::unique_ptr<RowCursor>* cursor) override {
     key_set_read_ = read_arg.key_set.DebugString();
+    index_reads_.push_back(
+        read_arg.index.empty() ? "" : read_arg.index + ": " + key_set_read_);
     *cursor = std::make_unique<test::TestRowCursor>(
         std::vector<std::string>{}, std::vector<const googlesql::Type*>{},
         std::vector<std::vector<googlesql::Value>>{});
@@ -145,7 +147,11 @@ class KeySetRecordingRowReader : public RowReader {
 
   const std::string& key_set_read() const { return key_set_read_; }
 
+  // One entry per read, empty for a read of the table itself.
+  const std::vector<std::string>& index_reads() const { return index_reads_; }
+
  private:
+  std::vector<std::string> index_reads_;
   std::string key_set_read_;
 };
 
@@ -228,7 +234,17 @@ class QueryableTableKeyFilterTest : public testing::Test {
                 id INT64 NOT NULL,
               ) PRIMARY KEY (reading, id))",
                                           R"(CREATE CHANGE STREAM tenant_stream
-                FOR tenant_rows)"},
+                FOR tenant_rows)",
+                                          R"(CREATE TABLE scoped_rows (
+                id INT64 NOT NULL,
+                scope STRING(36),
+                kind STRING(MAX),
+                parent INT64,
+              ) PRIMARY KEY (id))",
+                                          R"(CREATE INDEX scoped_by_kind
+                ON scoped_rows (scope, kind, id))",
+                                          R"(CREATE NULL_FILTERED INDEX
+                scoped_by_parent ON scoped_rows (parent, scope))"},
                                       &type_factory_));
   }
 
@@ -409,6 +425,49 @@ TEST_F(QueryableTableKeyFilterTest, NoFilterIsUsedWhenPushdownIsDisabled) {
 
   EXPECT_EQ(KeySetRead({kTenant, kId, kNote}, std::move(filters)),
             KeySet::All().DebugString());
+}
+
+TEST_F(QueryableTableKeyFilterTest, FiltersOnIndexColumnsReadTheIndexFirst) {
+  QueryableTable table{schema_->FindTable("scoped_rows"), &reader_};
+  const googlesql::Value scope = googlesql::values::String("s");
+  const googlesql::Value kind = googlesql::values::String("k");
+  ColumnFilters filters;
+  filters[1] = In({scope});
+  filters[2] = In({kind});
+
+  KeySetReadFrom(table, {0, 1, 2, 3}, std::move(filters));
+  EXPECT_THAT(reader_.index_reads(),
+              ElementsAre("scoped_by_kind: " + Prefixes({{scope, kind}}), ""));
+}
+
+TEST_F(QueryableTableKeyFilterTest, ThePrimaryKeyIsPreferredToAnEqualIndex) {
+  QueryableTable table{schema_->FindTable("scoped_rows"), &reader_};
+  ColumnFilters filters;
+  filters[0] = In({googlesql::values::Int64(1)});
+  filters[1] = In({googlesql::values::String("s")});
+
+  EXPECT_EQ(KeySetReadFrom(table, {0, 1, 2, 3}, std::move(filters)),
+            Prefixes({{googlesql::values::Int64(1)}}));
+  EXPECT_THAT(reader_.index_reads(), ElementsAre(""));
+}
+
+TEST_F(QueryableTableKeyFilterTest, ANullFilteredIndexNeedsItsColumnsFiltered) {
+  QueryableTable table{schema_->FindTable("scoped_rows"), &reader_};
+  const googlesql::Value parent = googlesql::values::Int64(7);
+  const googlesql::Value scope = googlesql::values::String("s");
+  ColumnFilters parent_only;
+  parent_only[3] = In({parent});
+  EXPECT_EQ(KeySetReadFrom(table, {0, 1, 2, 3}, std::move(parent_only)),
+            KeySet::All().DebugString());
+  EXPECT_THAT(reader_.index_reads(), ElementsAre(""));
+
+  ColumnFilters both;
+  both[1] = In({scope});
+  both[3] = In({parent});
+  KeySetReadFrom(table, {0, 1, 2, 3}, std::move(both));
+  EXPECT_THAT(
+      reader_.index_reads(),
+      ElementsAre("", "scoped_by_parent: " + Prefixes({{parent, scope}}), ""));
 }
 
 // A PostgreSQL queue table has a googlesql column more than its backend table,
