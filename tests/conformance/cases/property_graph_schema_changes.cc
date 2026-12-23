@@ -31,6 +31,9 @@ namespace test {
 
 namespace {
 
+using ::googlesql_base::testing::StatusIs;
+using ::testing::HasSubstr;
+
 constexpr char kNamesGraph[] =
     "CREATE PROPERTY GRAPH People NODE TABLES (Person KEY (Id) "
     "LABEL Person PROPERTIES (Id, Name))";
@@ -91,6 +94,28 @@ TEST_F(PropertyGraphSchemaChangesTest, OneQueryCanUseAGraphTwice) {
                     "GRAPH_TABLE(people MATCH (p:Person) RETURN p.Id, p.Name) "
                     "b ON a.Id = b.Id"),
               IsOkAndHoldsRows({{"Margaret", "Margaret"}}));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, AViewReadsTheRecreatedGraph) {
+  constexpr char kViewQuery[] = "SELECT Id, Name FROM PeopleView";
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE VIEW PeopleView SQL SECURITY INVOKER AS "
+                    "GRAPH People MATCH (p:Person) "
+                    "RETURN p.Id AS Id, p.Name AS Name"})
+          .status());
+  EXPECT_THAT(Query(kViewQuery), IsOkAndHoldsRows({{1, "Margaret"}}));
+
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"DROP PROPERTY GRAPH People", kNicknamesGraph}).status());
+  EXPECT_THAT(Query(kViewQuery), IsOkAndHoldsRows({{1, "Peggy"}}));
+
+  GOOGLESQL_ASSERT_OK(UpdateSchema({"DROP PROPERTY GRAPH People"}).status());
+  EXPECT_THAT(Query(kViewQuery),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Property graph not found: People")));
+
+  GOOGLESQL_ASSERT_OK(UpdateSchema({kNamesGraph}).status());
+  EXPECT_THAT(Query(kViewQuery), IsOkAndHoldsRows({{1, "Margaret"}}));
 }
 
 }  // namespace
