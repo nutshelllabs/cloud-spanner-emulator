@@ -309,6 +309,48 @@ TEST_F(FilterPushdownTest, UncommittedWritesAreReadTheSame) {
   GOOGLESQL_EXPECT_OK(Rollback(txn));
 }
 
+TEST_F(FilterPushdownTest, InsertsHaveTheSameOutcome) {
+  for (int round = 0; round < kWriteRounds; ++round) {
+    GOOGLESQL_ASSERT_OK(CommitDml(RandomWrites()).status());
+  }
+  int refused = 0;
+  int accepted = 0;
+  for (int i = 0; i < kQueries; ++i) {
+    std::vector<std::string> rows;
+    const int row_count = 1 + Pick(3);
+    for (int row = 0; row < row_count; ++row) {
+      rows.push_back(absl::Substitute("($0, $1, $2, $3, $4)",
+                                      StringLiteral("s"), Int64Literal(),
+                                      TimestampLiteral(), StringLiteral("k"),
+                                      Int64Literal()));
+    }
+    const std::string insert = absl::StrCat(
+        Pick({"INSERT", "INSERT OR IGNORE", "INSERT OR UPDATE"}),
+        " INTO Items (Scope, Id, Day, Kind, Amount) VALUES ",
+        absl::StrJoin(rows, ", "));
+    SCOPED_TRACE(insert);
+    std::vector<std::string> outcomes;
+    for (const bool disabled : {true, false}) {
+      absl::SetFlag(&FLAGS_disable_query_key_filter_pushdown, disabled);
+      Transaction txn{Transaction::ReadWriteOptions()};
+      auto result = ExecuteDmlTransaction(txn, SqlStatement(insert));
+      if (result.ok()) {
+        GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+            auto items, QueryTransaction(txn, "SELECT * FROM Items"));
+        outcomes.push_back(absl::StrCat(result->RowsModified(), "\n",
+                                        absl::StrJoin(Printed(items), "\n")));
+      } else {
+        outcomes.push_back(result.status().ToString());
+      }
+      GOOGLESQL_ASSERT_OK(Rollback(txn));
+      ++(result.ok() ? accepted : refused);
+    }
+    EXPECT_EQ(outcomes[1], outcomes[0]);
+  }
+  EXPECT_GT(refused, 0);
+  EXPECT_GT(accepted, 0);
+}
+
 TEST_F(FilterPushdownTest, ParametersReturnTheSameRows) {
   for (int round = 0; round < kWriteRounds; ++round) {
     GOOGLESQL_ASSERT_OK(CommitDml(RandomWrites()).status());
