@@ -63,6 +63,10 @@ class Column : public SchemaNode {
   // Returns the type of the column.
   const googlesql::Type* GetType() const { return type_; }
 
+  // Whether an ALTER gave this column another type. Rows from before it are
+  // still stored under keys that hold values of the old type.
+  bool has_changed_type() const { return has_changed_type_; }
+
   // Returns a unique id of this column.
   const ColumnID id() const { return id_; }
 
@@ -269,6 +273,8 @@ class Column : public SchemaNode {
 
   // Type of this column.
   const googlesql::Type* type_;
+
+  bool has_changed_type_ = false;
 
   // The source column from the indexed table that this column is derived from.
   // Only used by index columns.

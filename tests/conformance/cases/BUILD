@@ -50,6 +50,7 @@ cc_library(
         "generated_column_read_write.cc",
         "identity_column.cc",
         "expression_index.cc",
+        "filter_pushdown.cc",
         "index_backfill.cc",
         "index_read_write.cc",
         "information_schema.cc",
@@ -126,6 +127,8 @@ cc_library(
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",  # buildcleaner: keep
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",

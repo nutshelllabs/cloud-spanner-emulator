@@ -210,6 +210,9 @@ class Column::Editor {
   const Column* get() const { return instance_; }
 
   Editor& set_type(const googlesql::Type* type) {
+    if (!type->Equals(instance_->type_)) {
+      instance_->has_changed_type_ = true;
+    }
     instance_->type_ = type;
     return *this;
   }
