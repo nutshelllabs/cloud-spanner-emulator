@@ -51,6 +51,7 @@
 #include "googlesql/resolved_ast/resolved_column.h"
 #include "googlesql/resolved_ast/resolved_node.h"
 #include "googlesql/resolved_ast/resolved_node_kind.pb.h"
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -88,6 +89,7 @@
 #include "backend/query/queryable_table.h"
 #include "backend/query/queryable_view.h"
 #include "backend/query/queue/queryable_queue_tvfs.h"
+#include "backend/schema/catalog/change_stream.h"
 #include "backend/schema/catalog/schema.h"
 #include "backend/schema/catalog/table.h"
 #include "backend/transaction/commit_timestamp.h"
@@ -1669,6 +1671,17 @@ QueryEngine::TryGetChangeStreamMetadata(const Query& query,
                                         const Schema* schema,
                                         bool in_read_write_txn) {
   const absl::Time start_time = absl::Now();
+  // The query has to be analyzed only if it can name a change stream. An
+  // escape is the one way to spell an identifier differently.
+  if (!absl::StrContains(query.sql, '\\') &&
+      absl::c_none_of(schema->change_streams(),
+                      [&query](const ChangeStream* change_stream) {
+                        return absl::StrContainsIgnoreCase(
+                            query.sql, change_stream->tvf_name());
+                      })) {
+    return ChangeStreamQueryValidator{schema, start_time, /*params=*/{}}
+        .change_stream_metadata();
+  }
   Query local_query;
   NormalizeParameterNames(schema, query, &local_query);
   GOOGLESQL_ASSIGN_OR_RETURN(auto analyzer_options,
