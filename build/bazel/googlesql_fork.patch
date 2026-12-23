@@ -368,11 +368,70 @@ index 9a3449a7..04a9257f 100644
  
    absl::flat_hash_map<const Column*, VariableId> source_node_variables,
        dest_node_variables;
+diff --git a/googlesql/reference_impl/operator.h b/googlesql/reference_impl/operator.h
+index ee30b525..2ee0444b 100644
+--- a/googlesql/reference_impl/operator.h
++++ b/googlesql/reference_impl/operator.h
+@@ -1602,6 +1602,13 @@ class EvaluatorTableScanOp final : public RelationalOp {
+       absl::Span<const TupleData* const> params, int num_extra_slots,
+       EvaluationContext* context) const override;
+ 
++  // As CreateIterator, but may leave out rows that have none of the given
++  // values in one of the given columns.
++  absl::StatusOr<std::unique_ptr<TupleIterator>> CreateIteratorForValues(
++      const absl::flat_hash_map<const Column*, std::vector<Value>>& values,
++      absl::Span<const TupleData* const> params, int num_extra_slots,
++      EvaluationContext* context) const;
++
+   // Returns the TupleSchema corresponding to the 'variables' passed to the
+   // constructor.
+   std::unique_ptr<TupleSchema> CreateOutputSchema() const override;
+@@ -5257,8 +5264,10 @@ class DMLInsertValueExpr final : public DMLValueExpr {
+       std::vector<std::vector<Value>>& dml_returning_rows) const;
+ 
+   // Populates 'original_rows' with the rows in the table before insertion. Each
+-  // Value has type 'table_array_type_->element_type()'.
++  // Value has type 'table_array_type_->element_type()'. May leave out rows
++  // whose primary key is not the one of a row in 'rows_to_insert'.
+   absl::Status PopulateRowsInOriginalTable(
++      absl::Span<const std::vector<Value>> rows_to_insert,
+       absl::Span<const TupleData* const> params, EvaluationContext* context,
+       std::vector<std::vector<Value>>* original_rows) const;
+ 
 diff --git a/googlesql/reference_impl/relational_op.cc b/googlesql/reference_impl/relational_op.cc
-index 83d466fe..4702ca2b 100644
+index 83d466fe..65a3ea22 100644
 --- a/googlesql/reference_impl/relational_op.cc
 +++ b/googlesql/reference_impl/relational_op.cc
-@@ -6300,6 +6300,117 @@ class GraphPathTupleIterator : public TupleIterator {
+@@ -539,6 +539,15 @@ absl::StatusOr<std::unique_ptr<TupleIterator>>
+ EvaluatorTableScanOp::CreateIterator(absl::Span<const TupleData* const> params,
+                                      int num_extra_slots,
+                                      EvaluationContext* context) const {
++  return CreateIteratorForValues(/*values=*/{}, params, num_extra_slots,
++                                 context);
++}
++
++absl::StatusOr<std::unique_ptr<TupleIterator>>
++EvaluatorTableScanOp::CreateIteratorForValues(
++    const absl::flat_hash_map<const Column*, std::vector<Value>>& values,
++    absl::Span<const TupleData* const> params, int num_extra_slots,
++    EvaluationContext* context) const {
+   std::optional<absl::Time> read_time;
+   if (read_time_ != nullptr) {
+     std::shared_ptr<TupleSlot::SharedProtoState> shared_state;
+@@ -569,6 +578,12 @@ EvaluatorTableScanOp::CreateIterator(absl::Span<const TupleData* const> params,
+                      arg->Eval(params, context));
+     filter_list_map[arg->column_idx()].push_back(std::move(filter));
+   }
++  for (int i = 0; i < table_column_list_.size(); ++i) {
++    auto it = values.find(table_column_list_[i]);
++    if (it != values.end()) {
++      filter_list_map[i].push_back(std::make_unique<ColumnFilter>(it->second));
++    }
++  }
+ 
+   absl::flat_hash_map<int, std::unique_ptr<ColumnFilter>> filter_map;
+   for (const auto& entry : filter_list_map) {
+@@ -6300,6 +6315,117 @@ class GraphPathTupleIterator : public TupleIterator {
                                 .path_length = Value::Int64(len)};
    }
  
@@ -490,7 +549,7 @@ index 83d466fe..4702ca2b 100644
    absl::Status MaterializeAllPaths() {
      // Materialize each scan, then join the path elements together.
      // This is because each edge is a generator that encapsulates M*N actual
-@@ -6336,13 +6447,25 @@ class GraphPathTupleIterator : public TupleIterator {
+@@ -6336,13 +6462,25 @@ class GraphPathTupleIterator : public TupleIterator {
            ExtractSubpathsFromPathFactor(path_factor_iterators_[i].get(),
                                          cost_slot_indices_[i]));
  
@@ -520,3 +579,97 @@ index 83d466fe..4702ca2b 100644
        }
  
        paths = std::move(new_paths);
+diff --git a/googlesql/reference_impl/value_expr.cc b/googlesql/reference_impl/value_expr.cc
+index 5c6602be..a732cf15 100644
+--- a/googlesql/reference_impl/value_expr.cc
++++ b/googlesql/reference_impl/value_expr.cc
+@@ -2860,12 +2860,9 @@ absl::Status DMLValueExpr::EvalGeneratedColumnsByTopologicalOrder(
+ 
+ // Evaluates 'op' on 'params', then populates 'schema' and 'datas' with the
+ // corresponding TupleSchema and TupleDatas.
+-static absl::Status EvalRelationalOp(
+-    const RelationalOp& op, absl::Span<const TupleData* const> params,
+-    EvaluationContext* context, std::unique_ptr<TupleSchema>* schema,
++static absl::Status ReadAllTuples(
++    std::unique_ptr<TupleIterator> iter, std::unique_ptr<TupleSchema>* schema,
+     std::vector<std::unique_ptr<TupleData>>* datas) {
+-  GOOGLESQL_ASSIGN_OR_RETURN(std::unique_ptr<TupleIterator> iter,
+-                   op.CreateIterator(params, /*num_extra_slots=*/0, context));
+   *schema = std::make_unique<TupleSchema>(iter->Schema().variables());
+   // We disable reordering when iterating over relations when processing DML
+   // statements for backwards compatibility with the text-based reference
+@@ -2884,6 +2881,15 @@ static absl::Status EvalRelationalOp(
+   return absl::OkStatus();
+ }
+ 
++static absl::Status EvalRelationalOp(
++    const RelationalOp& op, absl::Span<const TupleData* const> params,
++    EvaluationContext* context, std::unique_ptr<TupleSchema>* schema,
++    std::vector<std::unique_ptr<TupleData>>* datas) {
++  GOOGLESQL_ASSIGN_OR_RETURN(std::unique_ptr<TupleIterator> iter,
++                   op.CreateIterator(params, /*num_extra_slots=*/0, context));
++  return ReadAllTuples(std::move(iter), schema, datas);
++}
++
+ // -------------------------------------------------------
+ // DMLDeleteValueExpr
+ // -------------------------------------------------------
+@@ -4429,7 +4435,8 @@ absl::StatusOr<Value> DMLInsertValueExpr::Eval(
+   }
+ 
+   std::vector<std::vector<Value>> original_rows;
+-  GOOGLESQL_RETURN_IF_ERROR(PopulateRowsInOriginalTable(params, context, &original_rows));
++  GOOGLESQL_RETURN_IF_ERROR(PopulateRowsInOriginalTable(rows_to_insert, params, context,
++                                              &original_rows));
+ 
+   absl::string_view duplicate_primary_key_error_prefix =
+       "Found two rows with primary key";
+@@ -4680,15 +4687,46 @@ absl::Status DMLInsertValueExpr::PopulateReturningRows(
+ }
+ 
+ absl::Status DMLInsertValueExpr::PopulateRowsInOriginalTable(
++    absl::Span<const std::vector<Value>> rows_to_insert,
+     absl::Span<const TupleData* const> params, EvaluationContext* context,
+     std::vector<std::vector<Value>>* original_rows) const {
+   GOOGLESQL_ASSIGN_OR_RETURN(const RelationalOp* relational_op,
+                    LookupResolvedScan(stmt()->table_scan()));
+ 
++  // A filter never matches NULL, but two NULL key values are the same key.
++  absl::flat_hash_map<const Column*, std::vector<Value>> key_values;
++  GOOGLESQL_ASSIGN_OR_RETURN(const std::optional<std::vector<int>> primary_key_indexes,
++                   GetPrimaryKeyColumnIndexes(context));
++  if (primary_key_type_ != nullptr && primary_key_indexes.has_value() &&
++      !context->options().return_all_rows_for_dml) {
++    for (const int column_idx : *primary_key_indexes) {
++      std::vector<Value> column_values;
++      for (const std::vector<Value>& row : rows_to_insert) {
++        if (row[column_idx].is_null()) {
++          break;
++        }
++        column_values.push_back(row[column_idx]);
++      }
++      if (column_values.size() == rows_to_insert.size()) {
++        key_values[table_->GetColumn(column_idx)] = std::move(column_values);
++      }
++    }
++  }
++
+   std::unique_ptr<TupleSchema> tuple_schema;
+   std::vector<std::unique_ptr<TupleData>> tuples;
+-  GOOGLESQL_RETURN_IF_ERROR(EvalRelationalOp(*relational_op, params, context,
+-                                   &tuple_schema, &tuples));
++  const auto* table_scan =
++      dynamic_cast<const EvaluatorTableScanOp*>(relational_op);
++  if (table_scan != nullptr && !key_values.empty()) {
++    GOOGLESQL_ASSIGN_OR_RETURN(
++        std::unique_ptr<TupleIterator> iter,
++        table_scan->CreateIteratorForValues(key_values, params,
++                                            /*num_extra_slots=*/0, context));
++    GOOGLESQL_RETURN_IF_ERROR(ReadAllTuples(std::move(iter), &tuple_schema, &tuples));
++  } else {
++    GOOGLESQL_RETURN_IF_ERROR(EvalRelationalOp(*relational_op, params, context,
++                                     &tuple_schema, &tuples));
++  }
+ 
+   for (const std::unique_ptr<TupleData>& tuple : tuples) {
+     // It is expensive to call this for every row, but this code is only used
