@@ -73,6 +73,7 @@ cc_library(
         "pg_views_test.cc",
         "primary_keys.cc",
         "property_graph_schema_changes.cc",
+        "quantified_paths.cc",
         "query.cc",
         "query_hints.cc",
         "query_modes.cc",
