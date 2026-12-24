@@ -414,7 +414,7 @@ index ee30b525..2ee0444b 100644
        std::vector<std::vector<Value>>* original_rows) const;
  
 diff --git a/googlesql/reference_impl/relational_op.cc b/googlesql/reference_impl/relational_op.cc
-index 83d466fe..65a3ea22 100644
+index 83d466fe..006b79f9 100644
 --- a/googlesql/reference_impl/relational_op.cc
 +++ b/googlesql/reference_impl/relational_op.cc
 @@ -539,6 +539,15 @@ absl::StatusOr<std::unique_ptr<TupleIterator>>
@@ -594,6 +594,22 @@ index 83d466fe..65a3ea22 100644
        }
  
        paths = std::move(new_paths);
+@@ -6807,11 +6945,13 @@ class QuantifiedGraphPathTupleIterator : public TupleIterator {
+     // according to path prefix constraints.
+     GOOGLESQL_ASSIGN_OR_RETURN(
+         auto path_priority_queue,
+-        PathPriorityQueue::Create(prefix_context_, &memory_tracker_));
++        PathPriorityQueue::Create(prefix_context_));
+ 
+     // Queue that holds paths from start until current iteration.
++    // Queued paths share their element values. Counting each path at full size
++    // reports far more than the queue holds, and costs more than the traversal.
+     MemoryTrackedQueue<std::queue<PathState>> queue(
+-        &memory_tracker_,
++        /*memory_tracker=*/nullptr,
+         [](const PathState& state) { return GetPathStateSize(state); });
+     for (const Value& node : starting_nodes_) {
+       PathState path_state;
 diff --git a/googlesql/reference_impl/value_expr.cc b/googlesql/reference_impl/value_expr.cc
 index 5c6602be..a732cf15 100644
 --- a/googlesql/reference_impl/value_expr.cc
