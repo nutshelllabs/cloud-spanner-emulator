@@ -36,6 +36,7 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "backend/query/analyzer_options.h"
@@ -330,6 +331,37 @@ TEST_F(CatalogTest, ATableIsBuiltOnceAndFoundInAnyCase) {
   EXPECT_EQ(table->FullName(), "Items");
   GOOGLESQL_ASSERT_OK(catalog().FindTable({"things"}, &table));
   EXPECT_EQ(table->FullName(), "Things");
+}
+
+// A column expression that reads its own table would look that table up again
+// while it is being built.
+TEST_F(CatalogTest, ColumnExpressionsCannotReadTables) {
+  googlesql::TypeFactory type_factory;
+  const std::string table = "CREATE TABLE T (Id INT64) PRIMARY KEY (Id)";
+  for (const std::string column :
+       {"X INT64 DEFAULT ((SELECT COUNT(*) FROM T))",
+        "X INT64 DEFAULT (IF(EXISTS(SELECT 1 FROM T), 1, 2))",
+        "X INT64 AS ((SELECT COUNT(*) FROM T)) STORED"}) {
+    EXPECT_THAT(
+        test::CreateSchemaFromDDL(
+            {table, absl::StrCat("ALTER TABLE T ADD COLUMN ", column)},
+            &type_factory),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 testing::HasSubstr("Cannot use non-scalar expressions")))
+        << column;
+  }
+  const std::string pg_table = "CREATE TABLE t (id bigint PRIMARY KEY)";
+  for (const std::string column :
+       {"x bigint DEFAULT ((SELECT count(*) FROM t))",
+        "x bigint GENERATED ALWAYS AS ((SELECT count(*) FROM t)) STORED"}) {
+    EXPECT_THAT(
+        test::CreateSchemaFromDDL(
+            {pg_table, absl::StrCat("ALTER TABLE t ADD COLUMN ", column)},
+            &type_factory, "", database_api::DatabaseDialect::POSTGRESQL),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 testing::HasSubstr("Cannot use non-scalar expressions")))
+        << column;
+  }
 }
 
 TEST_F(CatalogTest, ListingTablesIncludesTablesNotLookedUp) {
