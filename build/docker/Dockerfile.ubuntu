@@ -148,6 +148,10 @@ COPY --from=build /tmp/runtime-libs/ /usr/lib/
 # PST8PDT, Asia/Calcutta, and GMT) omitted from Debian 13 distroless tzdata.
 COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
 
+# This base image has no /etc/localtime. Without TZ, every conversion to local
+# time searches for it again, which slows down each insert.
+ENV TZ=UTC
+
 # Copy licenses
 COPY --from=build /src/licenses.txt.gz .
 
