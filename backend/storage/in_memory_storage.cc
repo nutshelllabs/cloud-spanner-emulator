@@ -94,33 +94,24 @@ absl::Status InMemoryStorage::Lookup(
     values->clear();
   }
 
+  // No caller reads the text of these errors, and each insert causes one.
   // Lookup for given table.
   auto table_itr = tables_.find(table_id);
   if (table_itr == tables_.end()) {
-    return absl::Status(
-        absl::StatusCode::kNotFound,
-        absl::StrCat("Key: ", key.DebugString(), " not found for table: ",
-                     table_id, " at timestamp: ", absl::FormatTime(timestamp)));
+    return absl::Status(absl::StatusCode::kNotFound, "");
   }
   const Table& table = table_itr->second;
 
   // Lookup for given key.
   auto row_itr = table.find(key);
   if (row_itr == table.end()) {
-    return absl::Status(
-        absl::StatusCode::kNotFound,
-        absl::StrCat("Key: ", key.DebugString(), " not found for table: ",
-                     table_id, " at timestamp: ", absl::FormatTime(timestamp)));
+    return absl::Status(absl::StatusCode::kNotFound, "");
   }
   const Row& row = row_itr->second;
 
   // Verify if the row exists at the given timestamp.
   if (!Exists(row, timestamp)) {
-    return absl::Status(
-        absl::StatusCode::kNotFound,
-        absl::StrCat(
-            "Key: ", key.DebugString(), " does not exist for table: ", table_id,
-            " at the given timestamp: " + absl::FormatTime(timestamp)));
+    return absl::Status(absl::StatusCode::kNotFound, "");
   }
 
   // For request without columns, return ok since the key exist.
