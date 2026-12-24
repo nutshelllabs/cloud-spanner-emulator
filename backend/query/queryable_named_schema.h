@@ -27,11 +27,12 @@
 #include "absl/status/status.h"
 #include "backend/common/case.h"
 #include "backend/query/function_catalog.h"
+#include "backend/query/lazy_tables.h"
 #include "backend/query/queryable_model.h"
 #include "backend/query/queryable_sequence.h"
-#include "backend/query/queryable_table.h"
 #include "backend/query/queryable_view.h"
 #include "backend/schema/catalog/named_schema.h"
+#include "backend/schema/catalog/schema.h"
 
 namespace google {
 namespace spanner {
@@ -43,8 +44,8 @@ namespace backend {
 // backend NamedSchema.
 class QueryableNamedSchema : public googlesql::EnumerableCatalog {
  public:
-  explicit QueryableNamedSchema(
-      const backend::NamedSchema* backend_named_schema);
+  QueryableNamedSchema(const backend::NamedSchema* backend_named_schema,
+                       LazyTables::Builder table_builder);
 
   const backend::NamedSchema* wrapped_named_schema() const {
     return wrapped_named_schema_;
@@ -60,8 +61,11 @@ class QueryableNamedSchema : public googlesql::EnumerableCatalog {
     sequences_[sequence->Name()] = std::move(sequence);
   }
 
-  void AddObject(std::unique_ptr<const QueryableTable> table) {
-    tables_[table->Name()] = std::move(table);
+  void AddObject(TableSource source) {
+    tables_.Add(std::string(SDLObjectName::GetInSchemaName(
+                    source.is_synonym ? source.table->synonym()
+                                      : source.table->Name())),
+                source);
   }
 
   void AddObject(std::unique_ptr<const QueryableView> view) {
@@ -100,7 +104,7 @@ class QueryableNamedSchema : public googlesql::EnumerableCatalog {
                            const FindOptions& options) final;
 
  private:
-  CaseInsensitiveStringMap<std::unique_ptr<const QueryableTable>> tables_;
+  LazyTables tables_;
   CaseInsensitiveStringMap<std::unique_ptr<const QueryableSequence>> sequences_;
   CaseInsensitiveStringMap<std::unique_ptr<const QueryableView>> views_;
   CaseInsensitiveStringMap<std::unique_ptr<const QueryableModel>> models_;

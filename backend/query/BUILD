@@ -620,6 +620,7 @@ cc_library(
         ":function_catalog",
         ":information_schema_catalog",
         ":pg_catalog",
+        ":lazy_tables",
         ":queryable_model",
         ":queryable_named_schema",
         ":queryable_property_graph",
@@ -762,6 +763,20 @@ cc_library(
 )
 
 cc_library(
+    name = "lazy_tables",
+    hdrs = ["lazy_tables.h"],
+    deps = [
+        ":queryable_table",
+        "//backend/common:case",
+        "//backend/schema/catalog:schema",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googlesql//googlesql/public:catalog",
+    ],
+)
+
+cc_library(
     name = "queryable_named_schema",
     srcs = [
         "queryable_named_schema.cc",
@@ -771,6 +786,7 @@ cc_library(
     ],
     deps = [
         ":function_catalog",
+        ":lazy_tables",
         ":queryable_model",
         ":queryable_sequence",
         ":queryable_table",

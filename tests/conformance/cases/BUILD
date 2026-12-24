@@ -91,6 +91,7 @@ cc_library(
         "singleton_tables.cc",
         "snapshot_reads.cc",
         "spanner_sys.cc",
+        "table_lookups.cc",
         "tablesample.cc",
         "thread_safety.cc",
         "transaction_errors.cc",

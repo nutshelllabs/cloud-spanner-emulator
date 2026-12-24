@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "google/protobuf/struct.pb.h"
 #include "googlesql/public/analyzer_options.h"
@@ -39,6 +40,7 @@
 #include "backend/common/case.h"
 #include "backend/query/analyzer_options.h"
 #include "backend/query/function_catalog.h"
+#include "backend/query/lazy_tables.h"
 #include "backend/query/queryable_model.h"
 #include "backend/query/queryable_named_schema.h"
 #include "backend/query/queryable_property_graph.h"
@@ -182,7 +184,7 @@ class Catalog : public googlesql::EnumerableCatalog {
   const Schema* schema_ = nullptr;
 
   // Tables available in the default schema.
-  CaseInsensitiveStringMap<std::unique_ptr<const QueryableTable>> tables_;
+  LazyTables tables_;
   CaseInsensitiveStringMap<std::unique_ptr<const QueryableView>> views_;
   CaseInsensitiveStringMap<std::unique_ptr<const QueryableModel>> models_;
 
@@ -190,8 +192,15 @@ class Catalog : public googlesql::EnumerableCatalog {
   CaseInsensitiveStringMap<std::unique_ptr<const QueryablePropertyGraph>>
       property_graphs_;
 
-  // Types available in the default schema.
-  CaseInsensitiveStringMap<const googlesql::Type*> types_;
+  // The column types of `type_tables_`, collected when first needed.
+  const CaseInsensitiveStringMap<const googlesql::Type*>& GetColumnTypes() const
+      ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Adds a table to the default schema.
+  void AddTable(const std::string& name, TableSource source);
+
+  // Tables of the default schema whose column types can be looked up by name.
+  std::vector<const Table*> type_tables_;
 
   // Change Stream TVFs available in the default schema.
   CaseInsensitiveStringMap<
@@ -215,6 +224,9 @@ class Catalog : public googlesql::EnumerableCatalog {
 
   // Mutex to protect state below.
   mutable absl::Mutex mu_;
+
+  mutable std::optional<CaseInsensitiveStringMap<const googlesql::Type*>>
+      column_types_ ABSL_GUARDED_BY(mu_);
 
   // Information schema catalog (created only if accessed).
   mutable std::unique_ptr<googlesql::Catalog> information_schema_catalog_

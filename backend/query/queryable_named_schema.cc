@@ -31,7 +31,9 @@ namespace emulator {
 namespace backend {
 
 QueryableNamedSchema::QueryableNamedSchema(
-    const backend::NamedSchema* backend_named_schema) {
+    const backend::NamedSchema* backend_named_schema,
+    LazyTables::Builder table_builder)
+    : tables_(std::move(table_builder)) {
   wrapped_named_schema_ = backend_named_schema;
 }
 
@@ -44,8 +46,8 @@ absl::Status QueryableNamedSchema::GetTable(const std::string& name,
     return absl::OkStatus();
   }
 
-  if (auto it = tables_.find(name); it != tables_.end()) {
-    *table = it->second.get();
+  if (const QueryableTable* found = tables_.Find(name); found != nullptr) {
+    *table = found;
     return absl::OkStatus();
   }
 
@@ -94,9 +96,7 @@ absl::Status QueryableNamedSchema::GetType(const std::string& name,
 
 absl::Status QueryableNamedSchema::GetTables(
     absl::flat_hash_set<const googlesql::Table*>* output) const {
-  for (auto iter = tables_.begin(); iter != tables_.end(); ++iter) {
-    output->insert(iter->second.get());
-  }
+  tables_.GetTables(output);
   for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
     output->insert(iter->second.get());
   }

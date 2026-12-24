@@ -414,7 +414,7 @@ absl::StatusOr<std::unique_ptr<const googlesql::AnalyzerOutput>>
 QueryableTable::AnalyzeColumnExpression(
     const Column* column, googlesql::TypeFactory* type_factory,
     googlesql::Catalog* catalog,
-    std::optional<const googlesql::AnalyzerOptions> opt_options) const {
+    const std::optional<const googlesql::AnalyzerOptions>& opt_options) const {
   std::unique_ptr<const googlesql::AnalyzerOutput> output = nullptr;
   bool enable_generated_pk =
       EmulatorFeatureFlags::instance().flags().enable_generated_pk;

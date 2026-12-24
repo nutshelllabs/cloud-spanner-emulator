@@ -85,7 +85,7 @@ class QueryableTable : public googlesql::Table {
   AnalyzeColumnExpression(
       const Column* column, googlesql::TypeFactory* type_factory,
       googlesql::Catalog* catalog,
-      std::optional<const googlesql::AnalyzerOptions> opt_options) const;
+      const std::optional<const googlesql::AnalyzerOptions>& opt_options) const;
 
   // Whether the table should be treated as a synonym.
   bool is_synonym_;

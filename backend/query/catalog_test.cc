@@ -18,7 +18,9 @@
 
 #include <cassert>
 #include <memory>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "google/spanner/admin/database/v1/spanner_database_admin.pb.h"
@@ -308,6 +310,55 @@ std::vector<std::string> PeopleGraphStatements() {
       "SOURCE KEY (Id) REFERENCES Person (Id) "
       "DESTINATION KEY (ToId) REFERENCES Person (Id))",
   };
+}
+
+TEST_F(CatalogTest, ATableIsBuiltOnceAndFoundInAnyCase) {
+  MakeCatalog({"CREATE SCHEMA app",
+               "CREATE TABLE app.Items (Id INT64, Name STRING(MAX) "
+               "DEFAULT ('unnamed')) PRIMARY KEY (Id)",
+               "CREATE TABLE Items (Id INT64, SYNONYM (Things)) "
+               "PRIMARY KEY (Id)"});
+  const googlesql::Table* table = nullptr;
+  GOOGLESQL_ASSERT_OK(catalog().FindTable({"app", "Items"}, &table));
+  const googlesql::Table* same_table = nullptr;
+  GOOGLESQL_ASSERT_OK(catalog().FindTable({"APP", "iTEMS"}, &same_table));
+  EXPECT_EQ(same_table, table);
+  EXPECT_EQ(table->FullName(), "app.Items");
+  EXPECT_EQ(table->NumColumns(), 2);
+
+  GOOGLESQL_ASSERT_OK(catalog().FindTable({"items"}, &table));
+  EXPECT_EQ(table->FullName(), "Items");
+  GOOGLESQL_ASSERT_OK(catalog().FindTable({"things"}, &table));
+  EXPECT_EQ(table->FullName(), "Things");
+}
+
+TEST_F(CatalogTest, ListingTablesIncludesTablesNotLookedUp) {
+  MakeCatalog({"CREATE TABLE A (Id INT64) PRIMARY KEY (Id)",
+               "CREATE TABLE B (Id INT64) PRIMARY KEY (Id)",
+               "CREATE VIEW V SQL SECURITY INVOKER AS SELECT A.Id FROM A"});
+  const googlesql::Table* a = nullptr;
+  GOOGLESQL_ASSERT_OK(catalog().FindTable({"A"}, &a));
+  absl::flat_hash_set<const googlesql::Table*> tables;
+  GOOGLESQL_ASSERT_OK(catalog().GetTables(&tables));
+  EXPECT_THAT(tables, Contains(a));
+  std::set<std::string> names;
+  for (const googlesql::Table* table : tables) names.insert(table->Name());
+  EXPECT_EQ(names, (std::set<std::string>{"A", "B", "V"}));
+}
+
+TEST_F(CatalogTest, ParallelLookupsReturnTheSameTable) {
+  MakeCatalog({"CREATE TABLE Items (Id INT64, Name STRING(MAX) "
+               "DEFAULT (CONCAT('a', 'b'))) PRIMARY KEY (Id)"});
+  std::vector<const googlesql::Table*> found(16, nullptr);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < found.size(); ++i) {
+    threads.emplace_back([this, &found, i] {
+      GOOGLESQL_EXPECT_OK(catalog().FindTable({"Items"}, &found[i]));
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  EXPECT_NE(found[0], nullptr);
+  EXPECT_THAT(found, testing::Each(found[0]));
 }
 
 TEST_F(CatalogTest, APropertyGraphIsBuiltOnceAndFoundInAnyCase) {
