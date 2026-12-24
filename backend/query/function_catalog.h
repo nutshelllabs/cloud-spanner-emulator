@@ -69,15 +69,38 @@ class FunctionCatalog {
   const backend::Schema* GetLatestSchema() const { return latest_schema_; }
 
  private:
-  void AddGoogleSQLBuiltInFunctions(googlesql::TypeFactory* type_factory);
-  void AddPGLambdaFunctions();
-  void AddSpannerFunctions();
-  void AddGraphSafeToJsonSignatures();
-  void AddMlFunctions(googlesql::TypeFactory* type_factory);
-  void AddSearchFunctions(googlesql::TypeFactory* type_factory);
+  // Functions that do not read the schema. Building them is slow, so all
+  // catalogs with the same settings share one immutable set for the lifetime of
+  // the process.
+  struct SharedFunctions {
+    CaseInsensitiveStringMap<std::unique_ptr<googlesql::Function>> functions;
+    CaseInsensitiveStringMap<std::unique_ptr<googlesql::TableValuedFunction>>
+        table_valued_functions;
+  };
 
-  void AddSpannerPGFunctions();
-  void AddFunctionAliases();
+  static const SharedFunctions* GetSharedFunctions(
+      const std::string& catalog_name,
+      admin::database::v1::DatabaseDialect dialect);
+
+  static void AddGoogleSQLBuiltInFunctions(
+      googlesql::TypeFactory* type_factory, SharedFunctions& shared);
+  static void AddSpannerFunctions(const std::string& catalog_name,
+                                  SharedFunctions& shared);
+  static void AddGraphSafeToJsonSignatures(SharedFunctions& shared);
+  static void AddMlFunctions(const std::string& catalog_name,
+                             googlesql::TypeFactory* type_factory,
+                             SharedFunctions& shared);
+  static void AddSearchFunctions(const std::string& catalog_name,
+                                 admin::database::v1::DatabaseDialect dialect,
+                                 googlesql::TypeFactory* type_factory,
+                                 SharedFunctions& shared);
+  static void AddSpannerPGFunctions(const std::string& catalog_name,
+                                    SharedFunctions& shared);
+  static void AddFunctionAliases(SharedFunctions& shared);
+
+  // Adds the functions that read `latest_schema_`.
+  void AddSequenceFunctions();
+  void AddPGLambdaFunctions();
 
   std::unique_ptr<googlesql::Function> GetPGToCharFunction(
       const std::string& catalog_name);
@@ -103,10 +126,12 @@ class FunctionCatalog {
   std::unique_ptr<googlesql::Function> GetNextSequenceValueFunction(
       const std::string& catalog_name);
 
-  CaseInsensitiveStringMap<std::unique_ptr<googlesql::Function>> functions_;
-  CaseInsensitiveStringMap<std::unique_ptr<googlesql::TableValuedFunction>>
-      table_valued_functions_;
   const std::string catalog_name_;
+  const SharedFunctions* const shared_;
+  // Functions that read `latest_schema_`. They hide shared functions of the
+  // same name.
+  CaseInsensitiveStringMap<std::unique_ptr<googlesql::Function>>
+      schema_functions_;
   // A pointer to the latest schema, since some functions need to access it
   // (e.g. sequence functions).
   const backend::Schema* latest_schema_;

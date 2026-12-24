@@ -33,6 +33,7 @@
 #include "googlesql/public/types/timestamp_util.h"
 #include "googlesql/public/types/type_factory.h"
 #include "googlesql/public/value.h"
+#include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -46,6 +47,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "absl/strings/substitute.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "backend/common/case.h"
 #include "backend/query/analyzer_options.h"
@@ -572,26 +574,55 @@ std::unique_ptr<googlesql::Function> SecureContextFunction(
 }
 }  // namespace
 
-FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
+FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* /*type_factory*/,
                                  const std::string& catalog_name,
                                  const backend::Schema* schema)
-    : catalog_name_(catalog_name), latest_schema_(schema) {
-  // Add the subset of GoogleSQL built-in functions supported by Cloud Spanner.
-  AddGoogleSQLBuiltInFunctions(type_factory);
-  // Add Cloud Spanner specific functions.
-  AddSpannerFunctions();
-  AddGraphSafeToJsonSignatures();
-  // Add aliases for the functions.
-  AddFunctionAliases();
-  AddMlFunctions(type_factory);
-  AddSpannerPGFunctions();
+    : catalog_name_(catalog_name),
+      shared_(GetSharedFunctions(
+          catalog_name,
+          schema != nullptr
+              ? schema->dialect()
+              : database_api::DatabaseDialect::GOOGLE_STANDARD_SQL)),
+      latest_schema_(schema) {
+  AddSequenceFunctions();
   AddPGLambdaFunctions();
-  AddSearchFunctions(type_factory);
-  AddMockGraphAlgoFunctions(table_valued_functions_);
+}
+
+const FunctionCatalog::SharedFunctions* FunctionCatalog::GetSharedFunctions(
+    const std::string& catalog_name, database_api::DatabaseDialect dialect) {
+  // The enabled language features depend on the proto flag.
+  using Settings = std::tuple<std::string, database_api::DatabaseDialect, bool>;
+  static absl::NoDestructor<absl::Mutex> mu;
+  static absl::NoDestructor<
+      absl::flat_hash_map<Settings, std::unique_ptr<const SharedFunctions>>>
+      cache;
+  static absl::NoDestructor<googlesql::TypeFactory> type_factory;
+
+  absl::MutexLock lock(*mu);
+  auto& cached = (*cache)[Settings(
+      catalog_name, dialect,
+      EmulatorFeatureFlags::instance().flags().enable_protos)];
+  if (cached == nullptr) {
+    auto shared = std::make_unique<SharedFunctions>();
+    // Add the subset of GoogleSQL built-in functions supported by Cloud
+    // Spanner.
+    AddGoogleSQLBuiltInFunctions(type_factory.get(), *shared);
+    // Add Cloud Spanner specific functions.
+    AddSpannerFunctions(catalog_name, *shared);
+    AddGraphSafeToJsonSignatures(*shared);
+    // Add aliases for the functions.
+    AddFunctionAliases(*shared);
+    AddMlFunctions(catalog_name, type_factory.get(), *shared);
+    AddSpannerPGFunctions(catalog_name, *shared);
+    AddSearchFunctions(catalog_name, dialect, type_factory.get(), *shared);
+    AddMockGraphAlgoFunctions(shared->table_valued_functions);
+    cached = std::move(shared);
+  }
+  return cached.get();
 }
 
 void FunctionCatalog::AddGoogleSQLBuiltInFunctions(
-    googlesql::TypeFactory* type_factory) {
+    googlesql::TypeFactory* type_factory, SharedFunctions& shared) {
   // Get all the GoogleSQL built-in functions.
   absl::flat_hash_map<std::string, std::unique_ptr<googlesql::Function>>
       function_map;
@@ -606,41 +637,44 @@ void FunctionCatalog::AddGoogleSQLBuiltInFunctions(
   // function rather than a constructor that is doing work.
   ABSL_DCHECK_OK(status);
 
-  // Move the data from the temporary function_map into functions_, keeping only
+  // Move the data from the temporary function_map into `shared`, keeping only
   // the functions that are available in Cloud Spanner.
   for (auto& [name, function] : function_map) {
-    functions_.emplace(name, std::move(function));
+    shared.functions.emplace(name, std::move(function));
   }
 }
 
-void FunctionCatalog::AddSpannerFunctions() {
+void FunctionCatalog::AddSpannerFunctions(const std::string& catalog_name,
+                                          SharedFunctions& shared) {
   // Add pending commit timestamp function to the list of known functions.
-  auto pending_commit_ts_func = PendingCommitTimestampFunction(catalog_name_);
-  functions_[pending_commit_ts_func->Name()] =
+  auto pending_commit_ts_func = PendingCommitTimestampFunction(catalog_name);
+  shared.functions[pending_commit_ts_func->Name()] =
       std::move(pending_commit_ts_func);
 
-  auto bit_reverse_func = BitReverseFunction(catalog_name_);
-  functions_[bit_reverse_func->Name()] = std::move(bit_reverse_func);
+  auto bit_reverse_func = BitReverseFunction(catalog_name);
+  shared.functions[bit_reverse_func->Name()] = std::move(bit_reverse_func);
+}
 
+void FunctionCatalog::AddSequenceFunctions() {
   auto get_internal_sequence_state_func =
       GetInternalSequenceStateFunction(catalog_name_);
-  functions_[get_internal_sequence_state_func->Name()] =
+  schema_functions_[get_internal_sequence_state_func->Name()] =
       std::move(get_internal_sequence_state_func);
 
   auto get_table_column_identity_state_func =
       GetTableColumnIdentityStateFunction(catalog_name_);
-  functions_[get_table_column_identity_state_func->Name()] =
+  schema_functions_[get_table_column_identity_state_func->Name()] =
       std::move(get_table_column_identity_state_func);
 
   auto get_next_sequence_value_func =
       GetNextSequenceValueFunction(catalog_name_);
-  functions_[get_next_sequence_value_func->Name()] =
+  schema_functions_[get_next_sequence_value_func->Name()] =
       std::move(get_next_sequence_value_func);
 }
 
-void FunctionCatalog::AddGraphSafeToJsonSignatures() {
-  auto it = functions_.find("safe_to_json");
-  if (it != functions_.end()) {
+void FunctionCatalog::AddGraphSafeToJsonSignatures(SharedFunctions& shared) {
+  auto it = shared.functions.find("safe_to_json");
+  if (it != shared.functions.end()) {
     it->second->AddSignature(googlesql::FunctionSignature(
         googlesql::types::JsonType(),
         {googlesql::FunctionArgumentType(googlesql::ARG_KIND_EXPR_GRAPH_NODE)},
@@ -652,65 +686,68 @@ void FunctionCatalog::AddGraphSafeToJsonSignatures() {
   }
 }
 
-void FunctionCatalog::AddMlFunctions(googlesql::TypeFactory* type_factory) {
+void FunctionCatalog::AddMlFunctions(const std::string& catalog_name,
+                                     googlesql::TypeFactory* type_factory,
+                                     SharedFunctions& shared) {
   {
-    auto ai_if = AiIfFunction(catalog_name_);
-    functions_[ai_if->Name()] = std::move(ai_if);
+    auto ai_if = AiIfFunction(catalog_name);
+    shared.functions[ai_if->Name()] = std::move(ai_if);
   }
 
   {
-    auto ai_score = AiScoreFunction(catalog_name_);
-    functions_[ai_score->Name()] = std::move(ai_score);
+    auto ai_score = AiScoreFunction(catalog_name);
+    shared.functions[ai_score->Name()] = std::move(ai_score);
   }
 
   {
-    auto ai_classify = AiClassifyFunction(catalog_name_, type_factory);
-    functions_[ai_classify->Name()] = std::move(ai_classify);
+    auto ai_classify = AiClassifyFunction(catalog_name, type_factory);
+    shared.functions[ai_classify->Name()] = std::move(ai_classify);
   }
 
   {
     auto ml_predict =
         std::make_unique<MlPredictTableValuedFunction>(/*safe=*/false);
-    table_valued_functions_.insert(
+    shared.table_valued_functions.insert(
         {ml_predict->FullName(), std::move(ml_predict)});
   }
 
   {
     auto safe_ml_predict =
         std::make_unique<MlPredictTableValuedFunction>(/*safe=*/true);
-    table_valued_functions_.insert(
+    shared.table_valued_functions.insert(
         {safe_ml_predict->FullName(), std::move(safe_ml_predict)});
   }
 
   {
-    auto ml_predict_row_func = MlPredictRowFunction(catalog_name_);
-    functions_[ml_predict_row_func->Name()] = std::move(ml_predict_row_func);
+    auto ml_predict_row_func = MlPredictRowFunction(catalog_name);
+    shared.functions[ml_predict_row_func->Name()] =
+        std::move(ml_predict_row_func);
   }
 }
 
-void FunctionCatalog::AddSearchFunctions(googlesql::TypeFactory* type_factory) {
-  auto dialect = database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
-  if (latest_schema_ != nullptr) {
-    dialect = latest_schema_->dialect();
-  }
-
+void FunctionCatalog::AddSearchFunctions(
+    const std::string& catalog_name,
+    admin::database::v1::DatabaseDialect dialect,
+    googlesql::TypeFactory* type_factory, SharedFunctions& shared) {
   auto search_functions =
-      query::search::GetSearchFunctions(type_factory, catalog_name_, dialect);
+      query::search::GetSearchFunctions(type_factory, catalog_name, dialect);
 
   for (auto& [name, function] : search_functions) {
-    functions_.emplace(name, std::move(function));
+    shared.functions.emplace(name, std::move(function));
   }
 }
 
 // Adds Spanner PG-specific functions to the list of known functions.
-void FunctionCatalog::AddSpannerPGFunctions() {
+void FunctionCatalog::AddSpannerPGFunctions(const std::string& catalog_name,
+                                            SharedFunctions& shared) {
   SpannerPGFunctions spanner_pg_functions =
-      GetSpannerPGFunctions(catalog_name_);
+      GetSpannerPGFunctions(catalog_name);
 
   for (auto& function : spanner_pg_functions) {
     // If function exists, add extra signatures instead of overwriting.
     // Needed for JSONB.
-    if (auto f = functions_.find(function->Name()); f != functions_.end()) {
+    if (auto f = shared.functions.find(function->Name());
+        f != shared.functions.end()) {
       // Copy the existing options and add any evaluators if they exist.
       googlesql::FunctionOptions function_options =
           f->second->function_options().Copy();
@@ -730,42 +767,52 @@ void FunctionCatalog::AddSpannerPGFunctions() {
       }
       f->second = std::move(new_function);
     } else {
-      functions_[function->Name()] = std::move(function);
+      shared.functions[function->Name()] = std::move(function);
     }
   }
 
-  SpannerPGTVFs spanner_pg_tvfs = GetSpannerPGTVFs(catalog_name_);
+  SpannerPGTVFs spanner_pg_tvfs = GetSpannerPGTVFs(catalog_name);
 
   for (auto& tvf : spanner_pg_tvfs) {
-    table_valued_functions_[tvf->FullName()] = std::move(tvf);
+    shared.table_valued_functions[tvf->FullName()] = std::move(tvf);
   }
 }
 
 void FunctionCatalog::GetFunction(const std::string& name,
                                   const googlesql::Function** output) const {
-  auto function_iter = functions_.find(name);
-  *output =
-      function_iter == functions_.end() ? nullptr : function_iter->second.get();
+  *output = nullptr;
+  if (auto it = schema_functions_.find(name); it != schema_functions_.end()) {
+    *output = it->second.get();
+  } else if (auto shared = shared_->functions.find(name);
+             shared != shared_->functions.end()) {
+    *output = shared->second.get();
+  }
 }
 
 void FunctionCatalog::GetFunctions(
     absl::flat_hash_set<const googlesql::Function*>* output) const {
-  for (const auto& [name, function] : functions_) {
+  for (const auto& [name, function] : schema_functions_) {
     output->insert(function.get());
+  }
+  for (const auto& [name, function] : shared_->functions) {
+    if (!schema_functions_.contains(name)) {
+      output->insert(function.get());
+    }
   }
 }
 
 void FunctionCatalog::GetTableValuedFunction(
     const std::string& name,
     const googlesql::TableValuedFunction** output) const {
-  auto i = table_valued_functions_.find(name);
-  *output = i == table_valued_functions_.end() ? nullptr : i->second.get();
+  auto it = shared_->table_valued_functions.find(name);
+  *output = it == shared_->table_valued_functions.end() ? nullptr
+                                                        : it->second.get();
 }
 
-void FunctionCatalog::AddFunctionAliases() {
+void FunctionCatalog::AddFunctionAliases(SharedFunctions& shared) {
   std::vector<std::pair<std::string, std::unique_ptr<googlesql::Function>>>
       aliases;
-  for (auto it = functions_.begin(); it != functions_.end(); ++it) {
+  for (auto it = shared.functions.begin(); it != shared.functions.end(); ++it) {
     const googlesql::Function* original_function = it->second.get();
     if (!original_function->alias_name().empty()) {
       googlesql::FunctionOptions function_options =
@@ -782,7 +829,7 @@ void FunctionCatalog::AddFunctionAliases() {
   }
 
   for (auto& alias : aliases) {
-    functions_.insert(std::move(alias));
+    shared.functions.insert(std::move(alias));
   }
 }
 
@@ -790,17 +837,18 @@ void FunctionCatalog::AddPGLambdaFunctions() {
   // These date/timestamp PG functions need to use a lambda to access the
   // default time zone in the latest schema, so they need to be defined here.
   auto to_char_function = GetPGToCharFunction(catalog_name_);
-  functions_[to_char_function->Name()] = std::move(to_char_function);
+  schema_functions_[to_char_function->Name()] = std::move(to_char_function);
   auto extract_function = GetPGExtractFunction(catalog_name_);
-  functions_[extract_function->Name()] = std::move(extract_function);
+  schema_functions_[extract_function->Name()] = std::move(extract_function);
   auto cast_to_timestamp_function = GetPGCastToTimestampFunction(catalog_name_);
-  functions_[cast_to_timestamp_function->Name()] =
+  schema_functions_[cast_to_timestamp_function->Name()] =
       std::move(cast_to_timestamp_function);
   auto cast_to_string_function = GetPGCastToStringFunction(catalog_name_);
-  functions_[cast_to_string_function->Name()] =
+  schema_functions_[cast_to_string_function->Name()] =
       std::move(cast_to_string_function);
   auto date_trunc_function = GetPGDateTruncFunction(catalog_name_);
-  functions_[date_trunc_function->Name()] = std::move(date_trunc_function);
+  schema_functions_[date_trunc_function->Name()] =
+      std::move(date_trunc_function);
 }
 
 std::unique_ptr<googlesql::Function> FunctionCatalog::GetPGToCharFunction(
