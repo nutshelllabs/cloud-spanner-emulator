@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "tests/common/proto_matchers.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_replace.h"
@@ -58,6 +60,7 @@ using testing::ElementsAre;
 using test::EqualsProto;
 using testing::HasSubstr;
 using test::proto::Partially;
+using googlesql_base::testing::IsOkAndHolds;
 using googlesql_base::testing::StatusIs;
 
 enum class SessionType {
@@ -165,8 +168,58 @@ class QueryApiTest : public test::ServerTest,
 
   SessionType GetSessionType() { return GetParam(); }
 
+  // Keeps every lock with its holder until the returned object goes away.
+  static auto NeverAbortLockHolders() {
+    const int probability = config::abort_current_transaction_probability();
+    config::set_abort_current_transaction_probability(0);
+    return absl::MakeCleanup([probability] {
+      config::set_abort_current_transaction_probability(probability);
+    });
+  }
+
+  // Runs one statement in the read-write transaction `*transaction_id`. Begins
+  // the transaction if the ID is empty.
+  absl::Status ExecuteInTransaction(const std::string& session,
+                                    std::string* transaction_id,
+                                    const std::string& sql) {
+    spanner_api::ExecuteSqlRequest request;
+    request.set_session(session);
+    request.set_sql(sql);
+    request.set_seqno(++seqno_);
+    if (transaction_id->empty()) {
+      request.mutable_transaction()->mutable_begin()->mutable_read_write();
+    } else {
+      request.mutable_transaction()->set_id(*transaction_id);
+    }
+    spanner_api::ResultSet response;
+    GOOGLESQL_RETURN_IF_ERROR(ExecuteSql(request, &response));
+    if (transaction_id->empty()) {
+      *transaction_id = response.metadata().transaction().id();
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status CommitTransaction(const std::string& session,
+                                 const std::string& transaction_id) {
+    spanner_api::CommitRequest request;
+    request.set_session(session);
+    request.set_transaction_id(transaction_id);
+    spanner_api::CommitResponse response;
+    return Commit(request, &response);
+  }
+
+  absl::StatusOr<std::string> CountRows(const std::string& table) {
+    spanner_api::ExecuteSqlRequest request;
+    request.set_session(test_session_uri_);
+    request.set_sql(absl::StrCat("SELECT COUNT(*) FROM ", table));
+    spanner_api::ResultSet response;
+    GOOGLESQL_RETURN_IF_ERROR(ExecuteSql(request, &response));
+    return response.rows(0).values(0).string_value();
+  }
+
   std::string test_session_uri_;
   std::string test_multiplexed_session_uri_;
+  int64_t seqno_ = 0;
 
  private:
   std::string GenerateProtoDescriptorBytesAsString() {
@@ -1386,6 +1439,73 @@ TEST_P(QueryApiTest, QueryInTransactionAbortedBySchemaChangeFails) {
       "WHERE TABLE_NAME = 'new_table'");
   EXPECT_THAT(ExecuteSql(request, &response),
               StatusIs(absl::StatusCode::kAborted));
+}
+
+// The query reads ahead into a table that another transaction holds, and
+// answers from the rows it read before. The transaction lost its insert, so it
+// must not commit.
+TEST_P(QueryApiTest, TransactionAbortedInsideASuccessfulQueryCannotCommit) {
+  auto restore_probability = NeverAbortLockHolders();
+  GOOGLESQL_ASSERT_OK(UpdateDatabaseDdl(
+      test_database_uri_,
+      {"CREATE TABLE held (int64_col INT64) PRIMARY KEY (int64_col)",
+       "CREATE TABLE target (int64_col INT64) PRIMARY KEY (int64_col)"}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(std::string holder_session,
+                                 CreateTestSession(/*multiplexed=*/false));
+  std::string holder;
+  GOOGLESQL_ASSERT_OK(ExecuteInTransaction(
+      holder_session, &holder, "INSERT INTO held (int64_col) VALUES (1)"));
+
+  const std::string session =
+      GetSessionUri(GetSessionType() == SessionType::kMultiplexedSession);
+  std::string transaction;
+  GOOGLESQL_ASSERT_OK(ExecuteInTransaction(
+      session, &transaction, "INSERT INTO target (int64_col) VALUES (1)"));
+  absl::Status query = ExecuteInTransaction(
+      session, &transaction,
+      "SELECT int64_col FROM test_table UNION ALL "
+      "SELECT int64_col FROM held LIMIT 2");
+  if (!query.ok()) {
+    EXPECT_THAT(query, StatusIs(absl::StatusCode::kAborted));
+  }
+
+  EXPECT_THAT(CommitTransaction(session, transaction),
+              StatusIs(absl::StatusCode::kAborted));
+  EXPECT_THAT(CountRows("target"), IsOkAndHolds("0"));
+  GOOGLESQL_EXPECT_OK(CommitTransaction(holder_session, holder));
+}
+
+TEST_P(QueryApiTest, TransactionAbortedInsideABatchCannotCommit) {
+  auto restore_probability = NeverAbortLockHolders();
+  GOOGLESQL_ASSERT_OK(UpdateDatabaseDdl(
+      test_database_uri_,
+      {"CREATE TABLE held (int64_col INT64) PRIMARY KEY (int64_col)",
+       "CREATE TABLE target (int64_col INT64) PRIMARY KEY (int64_col)"}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(std::string holder_session,
+                                 CreateTestSession(/*multiplexed=*/false));
+  std::string holder;
+  GOOGLESQL_ASSERT_OK(ExecuteInTransaction(
+      holder_session, &holder, "INSERT INTO held (int64_col) VALUES (1)"));
+
+  const std::string session =
+      GetSessionUri(GetSessionType() == SessionType::kMultiplexedSession);
+  std::string transaction;
+  GOOGLESQL_ASSERT_OK(ExecuteInTransaction(session, &transaction,
+                                           "SELECT int64_col FROM test_table"));
+  spanner_api::ExecuteBatchDmlRequest request;
+  request.set_session(session);
+  request.mutable_transaction()->set_id(transaction);
+  request.set_seqno(++seqno_);
+  request.add_statements()->set_sql(
+      "INSERT INTO target (int64_col) VALUES (1)");
+  request.add_statements()->set_sql("INSERT INTO held (int64_col) VALUES (2)");
+  spanner_api::ExecuteBatchDmlResponse response;
+  EXPECT_THAT(ExecuteBatchDml(request, &response),
+              StatusIs(absl::StatusCode::kAborted));
+
+  EXPECT_THAT(CommitTransaction(session, transaction),
+              StatusIs(absl::StatusCode::kAborted));
+  EXPECT_THAT(CountRows("target"), IsOkAndHolds("0"));
 }
 
 }  // namespace

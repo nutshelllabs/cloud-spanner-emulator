@@ -347,6 +347,14 @@ void ReadWriteTransaction::Reset() {
   state_ = State::kUninitialized;
 }
 
+void ReadWriteTransaction::ResetAborted() {
+  mu_.AssertHeld();
+
+  Reset();
+  ++retry_state_.abort_retry_count;
+  state_ = State::kAborted;
+}
+
 absl::Status ReadWriteTransaction::GuardedCall(
     OpType op, const std::function<absl::Status()>& fn) {
   absl::MutexLock lock(mu_);
@@ -377,8 +385,7 @@ absl::Status ReadWriteTransaction::GuardedCall(
       auto maybe_action_registry =
           action_manager_->GetActionsForSchema(schema_);
       if (!maybe_action_registry.ok()) {
-        Reset();
-        ++retry_state_.abort_retry_count;
+        ResetAborted();
         return error::AbortDueToConcurrentSchemaChange(id_);
       }
       action_registry_ = maybe_action_registry.value();
@@ -387,8 +394,7 @@ absl::Status ReadWriteTransaction::GuardedCall(
     }
     case State::kActive: {
       if (schema_ != versioned_catalog_->GetLatestSchema()) {
-        Reset();
-        ++retry_state_.abort_retry_count;
+        ResetAborted();
         return error::AbortDueToConcurrentSchemaChange(id_);
       }
       break;
@@ -399,11 +405,10 @@ absl::Status ReadWriteTransaction::GuardedCall(
 
   if (!status.ok()) {
     if (status.code() == absl::StatusCode::kAborted) {
-      // Reset the transaction and release the lock handle. Always reset the
-      // transaction in the case of an abort error. Aborts do not invalidate the
-      // transaction.
-      Reset();
-      ++retry_state_.abort_retry_count;
+      // Release the locks and drop the writes. The transaction stays aborted: a
+      // query that stops early can hide this error from the client, and a later
+      // commit must not succeed without the dropped writes.
+      ResetAborted();
     } else if (op != OpType::kRead) {
       // A failing read should never invalidate a transaction, but constraint
       // errors on other operation types will invalidate it.

@@ -307,12 +307,13 @@ TEST_F(ReadWriteTransactionTest,
 
   // Before commiting first transaction, starting another transaction is in
   // progress. Write for second transaction should consistently ABORT.
-  auto txn2 = CreateReadWriteTransaction();
   Mutation m2;
   m2.AddWriteOp(MutationOpType::kInsert, "test_table",
                 {"int64_col", "string_col"}, {{Int64(2), String("value-2")}});
   for (int i = 0; i < 5; i++) {
+    auto txn2 = CreateReadWriteTransaction();
     EXPECT_THAT(txn2->Write(m2), StatusIs(absl::StatusCode::kAborted));
+    EXPECT_EQ(txn2->state(), ReadWriteTransaction::State::kAborted);
   }
 
   // Commit the first transaction.
@@ -320,6 +321,7 @@ TEST_F(ReadWriteTransactionTest,
   EXPECT_EQ(txn1->state(), ReadWriteTransaction::State::kCommitted);
 
   // Now, secondary transaction can write / commit.
+  auto txn2 = CreateReadWriteTransaction();
   GOOGLESQL_EXPECT_OK(txn2->Write(m2));
   GOOGLESQL_EXPECT_OK(txn2->Commit());
   EXPECT_EQ(txn2->state(), ReadWriteTransaction::State::kCommitted);

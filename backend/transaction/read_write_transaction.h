@@ -153,6 +153,8 @@ class ReadWriteTransaction : public RowReader, public RowWriter {
   absl::Status ProcessChangeStreamWriteOps();
   // Resets the transaction and marks it Active.
   void Reset();
+  // Resets the transaction after an abort. Only a rollback can follow.
+  void ResetAborted();
 
   // Apply the constraint checks and effects to the writes.
   absl::Status ApplyValidators(const WriteOp& op);
