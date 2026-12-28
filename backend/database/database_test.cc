@@ -16,8 +16,10 @@
 
 #include "backend/database/database.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>  // NOLINT
 #include <utility>
 #include <vector>
 
@@ -26,13 +28,17 @@
 #include "googlesql/base/testing/status_matchers.h"
 #include "tests/common/proto_matchers.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
 #include "backend/access/read.h"
+#include "backend/access/write.h"
 #include "backend/datamodel/key_set.h"
 #include "backend/schema/updater/schema_updater.h"
 #include "backend/transaction/options.h"
 #include "common/clock.h"
 #include "common/config.h"
 #include "common/errors.h"
+#include "googlesql/base/status_macros.h"
 
 namespace google {
 namespace spanner {
@@ -300,6 +306,58 @@ TEST_F(DatabaseTest, SchemaChangeLocksSuccesfullyReleased) {
       db->CreateReadWriteTransaction(ReadWriteOptions(), RetryState()));
   GOOGLESQL_EXPECT_OK(txn->Read(read_column("T", "k1"), &row_cursor));
   GOOGLESQL_EXPECT_OK(txn->Commit());
+}
+
+TEST_F(DatabaseTest, ParallelFirstWritesToDifferentTables) {
+  constexpr int kRounds = 20;
+  constexpr int kTables = 100;
+  constexpr int kThreads = 32;
+
+  std::vector<std::string> create_statements;
+  for (int i = 0; i < kTables; ++i) {
+    create_statements.push_back(absl::StrCat(
+        "CREATE TABLE T", i, " (k INT64, v INT64) PRIMARY KEY (k)"));
+    create_statements.push_back(
+        absl::StrCat("CREATE UNIQUE INDEX I", i, " ON T", i, " (v)"));
+  }
+
+  for (int round = 0; round < kRounds; ++round) {
+    GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+        auto db, Database::Create(
+                     &clock_, kDatabaseId,
+                     SchemaChangeOperation{.statements = create_statements}));
+
+    auto write_row = [&db](const std::string& table) -> absl::Status {
+      GOOGLESQL_ASSIGN_OR_RETURN(
+          std::unique_ptr<ReadWriteTransaction> txn,
+          db->CreateReadWriteTransaction(ReadWriteOptions(), RetryState()));
+      Mutation m;
+      m.AddWriteOp(MutationOpType::kInsert, table, {"k", "v"},
+                   {{Int64(1), Int64(2)}});
+      GOOGLESQL_RETURN_IF_ERROR(txn->Write(m));
+      return txn->Commit();
+    };
+
+    absl::Notification start;
+    std::atomic<int> next_table = 0;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&] {
+        start.WaitForNotification();
+        for (int t = next_table++; t < kTables; t = next_table++) {
+          absl::Status status;
+          do {
+            status = write_row(absl::StrCat("T", t));
+          } while (absl::IsAborted(status));
+          GOOGLESQL_EXPECT_OK(status);
+        }
+      });
+    }
+    start.Notify();
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+  }
 }
 
 }  // namespace

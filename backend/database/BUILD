@@ -71,6 +71,7 @@ cc_test(
     deps = [
         ":database",
         "//backend/access:read",
+        "//backend/access:write",
         "//backend/datamodel:key_set",
         "//backend/schema/updater:schema_updater",
         "//backend/transaction:read_only_transaction",
@@ -81,6 +82,9 @@ cc_test(
         "@com_github_google_benchmark//:benchmark",
         "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googlesql//googlesql/base:status",
         "@com_google_googlesql//googlesql/base/testing:status_matchers",
         "@com_google_googletest//:gtest_main",
     ],

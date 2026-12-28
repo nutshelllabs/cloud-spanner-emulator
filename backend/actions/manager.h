@@ -56,22 +56,26 @@ class ActionRegistry {
                           googlesql::TypeFactory* type_factory);
 
   // Executes the list of validators that apply to the given operation.
-  absl::Status ExecuteValidators(const ActionContext* ctx, const WriteOp& op);
+  absl::Status ExecuteValidators(const ActionContext* ctx,
+                                 const WriteOp& op) const;
 
   // Executes the list of effectors that apply to the given operation.
-  absl::Status ExecuteEffectors(const ActionContext* ctx, const WriteOp& op);
+  absl::Status ExecuteEffectors(const ActionContext* ctx,
+                                const WriteOp& op) const;
 
   // Executes the evaluated key effector that applies to the given mutation op.
   absl::Status ExecuteEvaluatedKeyEffectors(
       const MutationOp& op,
       std::vector<std::vector<googlesql::Value>>* evaluated_values,
-      std::vector<const Column*>* columns_with_evaluated_values);
+      std::vector<const Column*>* columns_with_evaluated_values) const;
 
   // Executes the list of modifiers that apply to the given operation.
-  absl::Status ExecuteModifiers(const ActionContext* ctx, const WriteOp& op);
+  absl::Status ExecuteModifiers(const ActionContext* ctx,
+                                const WriteOp& op) const;
 
   // Executes the list of verifiers that apply to the given operation.
-  absl::Status ExecuteVerifiers(const ActionContext* ctx, const WriteOp& op);
+  absl::Status ExecuteVerifiers(const ActionContext* ctx,
+                                const WriteOp& op) const;
 
  private:
   // Initialize the validators, effectors, modifiers and verifiers for each
