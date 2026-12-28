@@ -129,6 +129,21 @@ TEST_F(QueryValidatorTest, ValidateHintWithUnmatchedValueTypeReturnsError) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(QueryValidatorTest, ValidateHintWithNullValueReturnsError) {
+  QueryableTable table{schema()->FindTable("test_table"), /*reader=*/nullptr};
+  std::unique_ptr<googlesql::ResolvedTableScan> resolved_table_scan =
+      googlesql::MakeResolvedTableScan(/*column_list=*/{}, &table,
+                                       /*for_system_time_expr=*/nullptr);
+  resolved_table_scan->add_hint_list(googlesql::MakeResolvedOption(
+      /*qualifier=*/"", /*name=*/"force_index",
+      googlesql::MakeResolvedLiteral(googlesql::Value::NullString())));
+
+  QueryEngineOptions opts;
+  QueryValidator validator{{.schema = schema()}, &opts};
+  ASSERT_THAT(resolved_table_scan->Accept(&validator),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST_F(QueryValidatorTest, ValidateForceIndexHintWithBaseTableReturnsOK) {
   QueryableTable table{schema()->FindTable("test_table"), /*reader=*/nullptr};
   std::unique_ptr<googlesql::ResolvedTableScan> resolved_table_scan =

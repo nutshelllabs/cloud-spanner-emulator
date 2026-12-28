@@ -24,6 +24,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/substitute.h"
 #include "googlesql/base/testing/status_matchers.h"
 #include "absl/memory/memory.h"
 #include "backend/query/analyzer_options.h"
@@ -85,7 +86,11 @@ class IndexHintValidatorTest : public testing::Test {
                                           R"(
       CREATE NULL_FILTERED INDEX NF_FN ON T4(JSON_VALUE(data, '$.id')))",
                                           R"(
-      ALTER TABLE T2 ADD FOREIGN KEY(col2) REFERENCES T1(col1))"},
+      ALTER TABLE T2 ADD FOREIGN KEY(col2) REFERENCES T1(col1))",
+                                          R"(
+      CREATE VIEW V1 SQL SECURITY INVOKER AS SELECT T1.k1 FROM T1)",
+                                          R"(
+      CREATE PROPERTY GRAPH G1 NODE TABLES (V1 KEY (k1)))"},
                                       &type_factory_));
 
     fn_catalog_ = std::make_unique<FunctionCatalog>(
@@ -134,6 +139,24 @@ TEST_F(IndexHintValidatorTest, InvalidIndexHintReturnsError) {
   IndexHintValidator validator{schema()};
   EXPECT_EQ(stmt->Accept(&validator),
             error::QueryHintIndexNotFound("T1", "I2"));
+}
+
+TEST_F(IndexHintValidatorTest, ViewsHaveNoIndexes) {
+  for (const char* sql : {
+           "SELECT k1 FROM V1@{force_index=$0}",
+           "GRAPH G1 MATCH (@{force_index=$0} n) RETURN n.k1",
+       }) {
+    SCOPED_TRACE(sql);
+    IndexHintValidator base_table_validator{schema()};
+    GOOGLESQL_EXPECT_OK(AnalyzeQuery(absl::Substitute(sql, "_BASE_TABLE"))
+                            ->resolved_statement()
+                            ->Accept(&base_table_validator));
+    IndexHintValidator index_validator{schema()};
+    EXPECT_EQ(AnalyzeQuery(absl::Substitute(sql, "I1"))
+                  ->resolved_statement()
+                  ->Accept(&index_validator),
+              error::QueryHintIndexNotFound("V1", "I1"));
+  }
 }
 
 TEST_F(IndexHintValidatorTest, InvalidIndexHintInInsertReturnsError) {
@@ -222,6 +245,10 @@ TEST_F(IndexHintValidatorTest, NullFilteredIndexUsableWithIsNotNullPredicate) {
            // The filter sits above a join over the hinted scan.
            "SELECT t1.col1 FROM T1@{force_index=NF_I1} t1 JOIN T2 t2 "
            "ON t1.k1 = t2.k2 WHERE t1.col1 IS NOT NULL",
+           "SELECT t1.col1 FROM T2 t2 LEFT JOIN T1@{force_index=NF_I1} t1 "
+           "ON t1.k1 = t2.k2 WHERE t1.col1 IS NOT NULL",
+           "SELECT col1 FROM T1@{force_index=NF_I1}, UNNEST([1, 2]) "
+           "WHERE col1 IS NOT NULL ORDER BY col1 LIMIT 1",
        }) {
     SCOPED_TRACE(sql);
     auto output = AnalyzeQuery(sql);
@@ -238,6 +265,13 @@ TEST_F(IndexHintValidatorTest, NullFilteredIndexUsableWithIsNotNullPredicate) {
            // The predicate is on another scan's column of the same name.
            "SELECT t1.col1 FROM T1@{force_index=NF_I1} t1 JOIN T1 t3 "
            "ON t1.k1 = t3.k1 WHERE t3.col1 IS NOT NULL",
+           // Another element of the list may match.
+           "SELECT k1 FROM T1@{force_index=NF_I1} WHERE 'x' IN (col1, 'x')",
+           // The filter applies to what the LIMIT or the aggregation leaves.
+           "SELECT k1 FROM (SELECT k1, col1 FROM T1@{force_index=NF_I1} "
+           "ORDER BY k1 LIMIT 1) WHERE col1 IS NOT NULL",
+           "SELECT col1 FROM T1@{force_index=NF_I1} GROUP BY col1 "
+           "HAVING col1 IS NOT NULL",
        }) {
     SCOPED_TRACE(sql);
     auto output = AnalyzeQuery(sql);

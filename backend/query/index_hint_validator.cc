@@ -56,6 +56,9 @@ namespace backend {
 
 namespace {
 
+// Names the table itself in a FORCE_INDEX hint.
+constexpr absl::string_view kBaseTable = "_base_table";
+
 // Query hints using generated names of managed indexes are special-cased. The
 // emulator and production name generators use different fingerprint algorithms,
 // so the generated names have different suffixes. A hint using a managed
@@ -95,13 +98,14 @@ bool HasGeneratedEmulatorName(const Index* index) {
 bool IsNullRejectingComparison(absl::string_view function_name) {
   static const auto* const kFunctions = new absl::flat_hash_set<std::string>{
       "$equal",   "$not_equal",        "$less", "$less_or_equal", "$greater",
-      "$greater_or_equal", "$in", "$between", "$like"};
+      "$greater_or_equal", "$between", "$like"};
   return kFunctions->contains(function_name);
 }
 
 // Appends to `exprs` every expression that `filter_expr` requires to be
 // non-null: the `x IS NOT NULL` conjuncts, which resolve to $not($is_null(x)),
-// and the operands of comparison conjuncts such as `x = 1` or `x > 'a'`.
+// and the operands of comparison conjuncts such as `x = 1` or `x > 'a'`. Of
+// `x IN (a, b)` only x: the list may contain a NULL next to a match.
 void CollectNotNullExprs(const googlesql::ResolvedExpr* filter_expr,
                          std::vector<const googlesql::ResolvedExpr*>* exprs) {
   if (filter_expr == nullptr ||
@@ -114,6 +118,10 @@ void CollectNotNullExprs(const googlesql::ResolvedExpr* filter_expr,
     for (const auto& arg : call->argument_list()) {
       CollectNotNullExprs(arg.get(), exprs);
     }
+    return;
+  }
+  if (name == "$in") {
+    exprs->push_back(call->argument_list(0));
     return;
   }
   if (IsNullRejectingComparison(name)) {
@@ -134,21 +142,61 @@ void CollectNotNullExprs(const googlesql::ResolvedExpr* filter_expr,
   }
 }
 
-// Collects the table scans in a resolved subtree.
-class TableScanCollector : public googlesql::ResolvedASTVisitor {
- public:
-  absl::Status VisitResolvedTableScan(
-      const googlesql::ResolvedTableScan* scan) override {
-    scans_.push_back(scan);
-    return DefaultVisit(scan);
-  }
-  const std::vector<const googlesql::ResolvedTableScan*>& scans() const {
-    return scans_;
-  }
-
- private:
-  std::vector<const googlesql::ResolvedTableScan*> scans_;
+struct FilteredTableScan {
+  const googlesql::ResolvedTableScan* scan;
+  // Whether an outer join between the filter and the scan adds rows of NULLs.
+  bool null_extended;
 };
+
+// Collects the table scans that a filter above `scan` could be moved to without
+// changing the result. It cannot pass a LIMIT or an aggregation, for example.
+void CollectFilteredTableScans(const googlesql::ResolvedScan* scan,
+                               bool null_extended,
+                               std::vector<FilteredTableScan>* scans) {
+  switch (scan->node_kind()) {
+    case googlesql::RESOLVED_TABLE_SCAN:
+      scans->push_back(
+          {scan->GetAs<googlesql::ResolvedTableScan>(), null_extended});
+      return;
+    case googlesql::RESOLVED_FILTER_SCAN:
+      return CollectFilteredTableScans(
+          scan->GetAs<googlesql::ResolvedFilterScan>()->input_scan(),
+          null_extended, scans);
+    case googlesql::RESOLVED_PROJECT_SCAN:
+      return CollectFilteredTableScans(
+          scan->GetAs<googlesql::ResolvedProjectScan>()->input_scan(),
+          null_extended, scans);
+    case googlesql::RESOLVED_ORDER_BY_SCAN:
+      return CollectFilteredTableScans(
+          scan->GetAs<googlesql::ResolvedOrderByScan>()->input_scan(),
+          null_extended, scans);
+    case googlesql::RESOLVED_ARRAY_SCAN: {
+      const auto* array_scan = scan->GetAs<googlesql::ResolvedArrayScan>();
+      if (array_scan->input_scan() != nullptr) {
+        CollectFilteredTableScans(array_scan->input_scan(), null_extended,
+                                  scans);
+      }
+      return;
+    }
+    case googlesql::RESOLVED_JOIN_SCAN: {
+      const auto* join = scan->GetAs<googlesql::ResolvedJoinScan>();
+      const auto type = join->join_type();
+      CollectFilteredTableScans(
+          join->left_scan(),
+          null_extended || type == googlesql::ResolvedJoinScan::RIGHT ||
+              type == googlesql::ResolvedJoinScan::FULL,
+          scans);
+      CollectFilteredTableScans(
+          join->right_scan(),
+          null_extended || type == googlesql::ResolvedJoinScan::LEFT ||
+              type == googlesql::ResolvedJoinScan::FULL,
+          scans);
+      return;
+    }
+    default:
+      return;
+  }
+}
 
 bool ScanProducesColumn(const googlesql::ResolvedTableScan* scan,
                         const googlesql::ResolvedColumn& column) {
@@ -268,11 +316,18 @@ absl::Status IndexHintValidator::VisitResolvedFilterScan(
   if (exprs.empty()) {
     return absl::OkStatus();
   }
-  TableScanCollector collector;
-  GOOGLESQL_RETURN_IF_ERROR(scan->input_scan()->Accept(&collector));
-  for (const googlesql::ResolvedTableScan* table_scan : collector.scans()) {
+  std::vector<FilteredTableScan> table_scans;
+  CollectFilteredTableScans(scan->input_scan(), /*null_extended=*/false,
+                            &table_scans);
+  for (const auto& [table_scan, null_extended] : table_scans) {
     auto& known = not_null_exprs_[table_scan];
-    known.insert(known.end(), exprs.begin(), exprs.end());
+    for (const googlesql::ResolvedExpr* expr : exprs) {
+      // An expression may be non-null for a row of NULLs, a column is not.
+      if (!null_extended ||
+          expr->node_kind() == googlesql::RESOLVED_COLUMN_REF) {
+        known.push_back(expr);
+      }
+    }
   }
   return absl::OkStatus();
 }
@@ -343,13 +398,26 @@ absl::Status IndexHintValidator::CollectGraphElementIndexHint(
     GOOGLESQL_RET_CHECK_EQ(hint->value()->node_kind(), googlesql::RESOLVED_LITERAL);
     const googlesql::Value& value =
         hint->value()->GetAs<googlesql::ResolvedLiteral>()->value();
-    GOOGLESQL_RET_CHECK(value.type()->IsString());
+    GOOGLESQL_RET_CHECK(value.type()->IsString() && !value.is_null());
+    if (absl::EqualsIgnoreCase(value.string_value(), kBaseTable)) {
+      break;
+    }
     GraphElementIndexHint index_hint;
     index_hint.index_name = value.string_value();
     for (const googlesql::GraphElementTable* element_table :
          scan->target_element_table_list()) {
-      index_hint.tables.push_back(
-          element_table->GetTable()->GetAs<QueryableTable>()->wrapped_table());
+      const googlesql::Table* table = element_table->GetTable();
+      // A view has no indexes.
+      if (table->Is<QueryableTable>()) {
+        index_hint.tables.push_back(
+            table->GetAs<QueryableTable>()->wrapped_table());
+      }
+    }
+    if (index_hint.tables.empty() &&
+        !scan->target_element_table_list().empty()) {
+      return error::QueryHintIndexNotFound(
+          scan->target_element_table_list(0)->GetTable()->Name(),
+          index_hint.index_name);
     }
     graph_index_hints_.push_back(std::move(index_hint));
     break;
@@ -377,7 +445,7 @@ absl::Status IndexHintValidator::VisitResolvedTableScan(
         GOOGLESQL_RET_CHECK_EQ(hint->value()->node_kind(), googlesql::RESOLVED_LITERAL);
         const googlesql::Value& value =
             hint->value()->GetAs<googlesql::ResolvedLiteral>()->value();
-        GOOGLESQL_RET_CHECK(value.type()->IsString());
+        GOOGLESQL_RET_CHECK(value.type()->IsString() && !value.is_null());
         index_hints_map_[table_scan] = value.string_value();
         break;
       }
@@ -390,6 +458,12 @@ absl::Status IndexHintValidator::VisitResolvedTableScan(
 absl::Status IndexHintValidator::ValidateIndexesForTables() {
   for (auto [table_scan, index_name] : index_hints_map_) {
     auto table = table_scan->table();
+    if (absl::EqualsIgnoreCase(index_name, kBaseTable)) {
+      continue;
+    }
+    if (!table->Is<QueryableTable>()) {
+      return error::QueryHintIndexNotFound(table->Name(), index_name);
+    }
     auto query_table = table->GetAs<QueryableTable>();
     GOOGLESQL_RETURN_IF_ERROR(ValidateIndexHint(query_table->wrapped_table(),
                                                 index_name, table_scan));
@@ -418,9 +492,6 @@ absl::Status IndexHintValidator::ValidateIndexesForTables() {
 absl::Status IndexHintValidator::ValidateIndexHint(
     const Table* schema_table, const std::string& index_name,
     const googlesql::ResolvedTableScan* table_scan) {
-  if (absl::EqualsIgnoreCase(index_name, "_base_table")) {
-    return absl::OkStatus();
-  }
   const auto* index =
       schema_table->FindIndex(schema_table->FindIndexQualifiedName(index_name));
 

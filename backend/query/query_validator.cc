@@ -171,6 +171,9 @@ absl::Status CollectHintsForNode(
   GOOGLESQL_RET_CHECK_EQ(hint->value()->node_kind(), googlesql::RESOLVED_LITERAL);
   const googlesql::Value& value =
       hint->value()->GetAs<googlesql::ResolvedLiteral>()->value();
+  if (value.is_null()) {
+    return error::InvalidHintValue(hint->name(), value.DebugString());
+  }
   if (FindHintIgnoreCase(*node_hint_map, hint->name()) != nullptr) {
     return error::MultipleValuesForSameHint(hint->name());
   }
