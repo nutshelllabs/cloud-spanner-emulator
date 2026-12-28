@@ -315,23 +315,6 @@ Catalog::Catalog(
     }
   }
 
-  for (const auto* graph : schema->property_graphs()) {
-    std::string name = graph->Name();
-    // Confirm that the property graph is not in a named schema as that is not
-    // supported yet.
-    if (SDLObjectName::IsFullyQualifiedName(name)) {
-      ABSL_LOG(FATAL) << "PropertyGraph not supported in named schemas. " << name;
-    }
-  }
-  // A graph is built when a query looks it up. No schema change is refused for
-  // breaking a graph, so the first query on each schema builds them all and
-  // fails if one is broken.
-  if (schema->ClaimPropertyGraphCheck()) {
-    for (const auto* graph : schema->property_graphs()) {
-      QueryablePropertyGraph(this, type_factory, graph).CheckDefinitions();
-    }
-  }
-
   if (change_stream_internal_lookup.has_value()) {
     auto change_stream =
         schema->FindChangeStream(change_stream_internal_lookup.value());
@@ -528,10 +511,11 @@ absl::Status Catalog::GetPropertyGraph(std::string_view name,
   }
   for (const auto* schema_graph : schema_->property_graphs()) {
     if (absl::EqualsIgnoreCase(schema_graph->Name(), name)) {
-      auto& built_graph = property_graphs_[schema_graph->Name()];
-      built_graph = std::make_unique<QueryablePropertyGraph>(
-          this, type_factory_, schema_graph);
+      GOOGLESQL_ASSIGN_OR_RETURN(
+          auto built_graph,
+          QueryablePropertyGraph::Create(this, type_factory_, schema_graph));
       graph = built_graph.get();
+      property_graphs_[schema_graph->Name()] = std::move(built_graph);
       return absl::OkStatus();
     }
   }

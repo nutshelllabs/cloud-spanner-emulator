@@ -28,7 +28,9 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -87,7 +89,8 @@ QueryableGraphPropertyDeclaration::QueryableGraphPropertyDeclaration(
     const QueryablePropertyGraph* property_graph, googlesql::Catalog* catalog,
     googlesql::TypeFactory* type_factory,
     const google::spanner::emulator::backend::PropertyGraph::
-        PropertyDeclaration* wrapped_property_declaration)
+        PropertyDeclaration* wrapped_property_declaration,
+    absl::Status& status)
     : property_graph_(property_graph),
       wrapped_property_declaration_(wrapped_property_declaration) {
   const googlesql::Type* type;
@@ -97,8 +100,8 @@ QueryableGraphPropertyDeclaration::QueryableGraphPropertyDeclaration(
       googlesql::AnalyzeType(wrapped_property_declaration->type,
                              analyzer_options, catalog, type_factory, &type);
   if (!analyze_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to analyze property type: "
-               << wrapped_property_declaration->type;
+    status.Update(analyze_status);
+    return;
   }
   type_ = type;
 }
@@ -162,27 +165,35 @@ QueryableGraphPropertyDefinition::GetValueExpression() const {
   return analyzer_output_->resolved_expr();
 }
 
-void QueryablePropertyGraph::CheckDefinitions() const {
+absl::StatusOr<std::unique_ptr<const QueryablePropertyGraph>>
+QueryablePropertyGraph::Create(
+    googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
+    const google::spanner::emulator::backend::PropertyGraph*
+        wrapped_property_graph) {
+  absl::Status status;
+  auto graph = absl::WrapUnique(new QueryablePropertyGraph(
+      catalog, type_factory, wrapped_property_graph, status));
+  GOOGLESQL_RETURN_IF_ERROR(status);
+  return graph;
+}
+
+absl::Status QueryablePropertyGraph::ValidateDefinitions() const {
   std::vector<const googlesql::GraphElementTable*> element_tables;
-  absl::flat_hash_set<const googlesql::GraphNodeTable*> node_tables;
-  absl::flat_hash_set<const googlesql::GraphEdgeTable*> edge_tables;
-  ABSL_CHECK_OK(GetNodeTables(node_tables));  // Crash OK
-  ABSL_CHECK_OK(GetEdgeTables(edge_tables));  // Crash OK
-  element_tables.insert(element_tables.end(), node_tables.begin(),
-                        node_tables.end());
-  element_tables.insert(element_tables.end(), edge_tables.begin(),
-                        edge_tables.end());
+  for (const auto& [_, node_table] : node_tables_) {
+    element_tables.push_back(node_table.get());
+  }
+  for (const auto& [_, edge_table] : edge_tables_) {
+    element_tables.push_back(edge_table.get());
+  }
   for (const googlesql::GraphElementTable* element_table : element_tables) {
     absl::flat_hash_set<const googlesql::GraphPropertyDefinition*> definitions;
-    ABSL_CHECK_OK(
-        element_table->GetPropertyDefinitions(definitions));  // Crash OK
+    GOOGLESQL_RETURN_IF_ERROR(
+        element_table->GetPropertyDefinitions(definitions));
     for (const googlesql::GraphPropertyDefinition* definition : definitions) {
-      if (!definition->GetValueExpression().ok()) {
-        ABSL_LOG(FATAL) << "Failed to analyze property definition expression: "
-                   << definition->expression_sql();
-      }
+      GOOGLESQL_RETURN_IF_ERROR(definition->GetValueExpression().status());
     }
   }
+  return absl::OkStatus();
 }
 
 std::string QueryableGraphElementLabel::FullName() const {
@@ -207,7 +218,8 @@ QueryableGraphElementTableInternal::QueryableGraphElementTableInternal(
     googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
     const QueryablePropertyGraph* property_graph,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable*
-        wrapped_element_table)
+        wrapped_element_table,
+    absl::Status& status)
     : property_graph_(property_graph),
       wrapped_element_table_(wrapped_element_table) {
   for (const auto& label_name : wrapped_element_table_->label_names()) {
@@ -215,7 +227,8 @@ QueryableGraphElementTableInternal::QueryableGraphElementTableInternal(
     absl::Status find_status =
         property_graph_->FindLabelByName(label_name, label);
     if (!find_status.ok()) {
-      ABSL_LOG(FATAL) << "Element Label not found in property graph: " << label_name;
+      status.Update(find_status);
+      return;
     }
     label_ptrs_[label_name] = label;
   }
@@ -225,8 +238,8 @@ QueryableGraphElementTableInternal::QueryableGraphElementTableInternal(
   absl::Status find_status =
       FindTable(catalog, data_source_table_name, &data_source_table);
   if (!find_status.ok()) {
-    ABSL_LOG(FATAL) << "Data source table not found in catalog: "
-               << data_source_table_name;
+    status.Update(find_status);
+    return;
   }
   data_source_table_ = data_source_table;
 
@@ -237,7 +250,8 @@ QueryableGraphElementTableInternal::QueryableGraphElementTableInternal(
       absl::MakeSpan(wrapped_element_table_->key_clause_columns()),
       ordinal_key_columns_idxs_);
   if (!match_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to match graph table columns: " << match_status;
+    status.Update(match_status);
+    return;
   }
 
   for (const auto& property_definition :
@@ -254,12 +268,12 @@ QueryableGraphElementTableInternal::QueryableGraphElementTableInternal(
   }
   if (wrapped_element_table_->has_dynamic_label_expression()) {
     dynamic_label_ = std::make_unique<QueryableGraphDynamicLabel>(
-        catalog, type_factory, property_graph, wrapped_element_table_);
+        catalog, type_factory, property_graph, wrapped_element_table_, status);
   }
 
   if (wrapped_element_table_->has_dynamic_properties_expression()) {
     dynamic_properties_ = std::make_unique<QueryableGraphDynamicProperties>(
-        catalog, type_factory, property_graph, wrapped_element_table_);
+        catalog, type_factory, property_graph, wrapped_element_table_, status);
   }
 }
 
@@ -319,18 +333,19 @@ QueryableGraphDynamicLabel::QueryableGraphDynamicLabel(
     googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
     const QueryablePropertyGraph* property_graph,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable*
-        element_table) {
+        element_table,
+    absl::Status& status) {
   if (element_table->dynamic_label_expression().empty()) {
-    ABSL_LOG(FATAL) << "Dynamic label expression is empty for element table: "
-               << element_table->name();
+    status.Update(absl::InternalError("Dynamic label expression is empty"));
+    return;
   }
   const googlesql::Table* data_source_table;
   const std::string& data_source_table_name = element_table->name();
   absl::Status find_status =
       FindTable(catalog, data_source_table_name, &data_source_table);
   if (!find_status.ok()) {
-    ABSL_LOG(FATAL) << "Data source table not found in catalog: "
-               << data_source_table_name;
+    status.Update(find_status);
+    return;
   }
   label_expression_ = element_table->dynamic_label_expression();
   googlesql::AnalyzerOptions analyzer_options =
@@ -343,8 +358,8 @@ QueryableGraphDynamicLabel::QueryableGraphDynamicLabel(
       googlesql::AnalyzeExpression(label_expression_, local_options, catalog,
                                    type_factory, &analyzer_output_);
   if (!analyze_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to analyze dynamic label expression: "
-               << label_expression_;
+    status.Update(analyze_status);
+    return;
   }
   ABSL_CHECK_NE(analyzer_output_->resolved_expr(), nullptr);
   GOOGLESQL_VLOG(analyzer_output_->resolved_expr()->type()->IsString() ||
@@ -362,18 +377,20 @@ QueryableGraphDynamicProperties::QueryableGraphDynamicProperties(
     googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
     const QueryablePropertyGraph* property_graph,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable*
-        element_table) {
+        element_table,
+    absl::Status& status) {
   if (element_table->dynamic_properties_expression().empty()) {
-    ABSL_LOG(FATAL) << "Dynamic properties expression is empty for element table: "
-               << element_table->name();
+    status.Update(
+        absl::InternalError("Dynamic properties expression is empty"));
+    return;
   }
   const googlesql::Table* data_source_table;
   std::string data_source_table_name = element_table->name();
   absl::Status find_status =
       FindTable(catalog, data_source_table_name, &data_source_table);
   if (!find_status.ok()) {
-    ABSL_LOG(FATAL) << "Data source table not found in catalog: "
-               << data_source_table_name;
+    status.Update(find_status);
+    return;
   }
   properties_expression_ = element_table->dynamic_properties_expression();
   googlesql::AnalyzerOptions analyzer_options =
@@ -386,8 +403,8 @@ QueryableGraphDynamicProperties::QueryableGraphDynamicProperties(
       googlesql::AnalyzeExpression(properties_expression_, local_options,
                                    catalog, type_factory, &analyzer_output_);
   if (!analyze_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to analyze dynamic properties expression: "
-               << properties_expression_;
+    status.Update(analyze_status);
+    return;
   }
   ABSL_CHECK_NE(analyzer_output_->resolved_expr(), nullptr);
   GOOGLESQL_VLOG(analyzer_output_->resolved_expr()->type()->IsJson())
@@ -399,31 +416,38 @@ QueryableGraphNodeTable::QueryableGraphNodeTable(
     googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
     const QueryablePropertyGraph* property_graph,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable*
-        node_table)
+        node_table,
+    absl::Status& status)
     : element_table_internals_(
           std::make_unique<QueryableGraphElementTableInternal>(
-              catalog, type_factory, property_graph, node_table)) {}
+              catalog, type_factory, property_graph, node_table, status)) {}
 
 QueryableGraphNodeTableReference::QueryableGraphNodeTableReference(
     googlesql::Catalog* catalog, const QueryablePropertyGraph* property_graph,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable::
         GraphNodeReference* wrapped_node_reference,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable*
-        wrapped_edge_table)
+        wrapped_edge_table,
+    absl::Status& status)
     : property_graph_(property_graph),
       wrapped_node_reference_(wrapped_node_reference) {
+  if (!status.ok()) {
+    return;
+  }
   const googlesql::GraphElementTable* referenced_graph_element_table = nullptr;
   absl::Status find_status = property_graph_->FindElementTableByName(
       wrapped_node_reference_->node_table_name, referenced_graph_element_table);
   if (!find_status.ok()) {
-    ABSL_LOG(FATAL) << "Referenced node table not found in property graph: "
-               << wrapped_node_reference_->node_table_name;
+    status.Update(find_status);
+    return;
   }
   const googlesql::GraphNodeTable* referenced_graph_node_table =
       referenced_graph_element_table->AsNodeTable();
   if (referenced_graph_node_table == nullptr) {
-    ABSL_LOG(FATAL) << "Referenced graph element is not a node table: "
-               << wrapped_node_reference_->node_table_name;
+    status.Update(absl::InternalError(
+        absl::StrCat("Referenced graph element is not a node table: ",
+                     wrapped_node_reference_->node_table_name)));
+    return;
   }
   const googlesql::Table* referenced_node_table =
       referenced_graph_node_table->GetTable();
@@ -433,15 +457,16 @@ QueryableGraphNodeTableReference::QueryableGraphNodeTableReference(
       absl::MakeSpan(wrapped_node_reference_->node_table_column_names),
       node_table_column_idxs_);
   if (!match_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to match graph table columns: " << match_status;
+    status.Update(match_status);
+    return;
   }
 
   const googlesql::Table* referencing_edge_table;
   find_status =
       FindTable(catalog, wrapped_edge_table->name(), &referencing_edge_table);
   if (!find_status.ok()) {
-    ABSL_LOG(FATAL) << "Data source table not found in catalog: "
-               << wrapped_edge_table->name();
+    status.Update(find_status);
+    return;
   }
 
   match_status = MatchGraphTableColumnHelper(
@@ -449,7 +474,8 @@ QueryableGraphNodeTableReference::QueryableGraphNodeTableReference(
       absl::MakeSpan(wrapped_node_reference_->edge_table_column_names),
       edge_table_column_idxs_);
   if (!match_status.ok()) {
-    ABSL_LOG(FATAL) << "Failed to match graph table columns: " << match_status;
+    status.Update(match_status);
+    return;
   }
 }
 
@@ -467,18 +493,19 @@ QueryableGraphEdgeTable::QueryableGraphEdgeTable(
     googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
     const QueryablePropertyGraph* property_graph,
     const google::spanner::emulator::backend::PropertyGraph::GraphElementTable*
-        edge_table)
+        edge_table,
+    absl::Status& status)
     : element_table_internals_(
           std::make_unique<QueryableGraphElementTableInternal>(
-              catalog, type_factory, property_graph, edge_table)),
+              catalog, type_factory, property_graph, edge_table, status)),
       source_node_table_reference_(
           std::make_unique<QueryableGraphNodeTableReference>(
               catalog, property_graph, &edge_table->source_node_reference(),
-              edge_table)),
+              edge_table, status)),
       target_node_table_reference_(
           std::make_unique<QueryableGraphNodeTableReference>(
               catalog, property_graph, &edge_table->target_node_reference(),
-              edge_table)) {}
+              edge_table, status)) {}
 
 }  // namespace backend
 

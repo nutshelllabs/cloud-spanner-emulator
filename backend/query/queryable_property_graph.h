@@ -57,7 +57,8 @@ class QueryableGraphPropertyDeclaration
       const QueryablePropertyGraph* property_graph, googlesql::Catalog* catalog,
       googlesql::TypeFactory* type_factory,
       const google::spanner::emulator::backend::PropertyGraph::
-          PropertyDeclaration* wrapped_property_declaration);
+          PropertyDeclaration* wrapped_property_declaration,
+      absl::Status& status);
 
   std::string FullName() const override;
   std::string Name() const override {
@@ -69,7 +70,7 @@ class QueryableGraphPropertyDeclaration
   const QueryablePropertyGraph* const property_graph_;
   const google::spanner::emulator::backend::PropertyGraph::
       PropertyDeclaration* const wrapped_property_declaration_;
-  const googlesql::Type* type_;
+  const googlesql::Type* type_ = nullptr;
 };
 
 class QueryableGraphPropertyDefinition
@@ -130,7 +131,8 @@ class QueryableGraphDynamicLabel : public googlesql::GraphDynamicLabel {
       googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
       const QueryablePropertyGraph* property_graph,
       const google::spanner::emulator::backend::PropertyGraph::
-          GraphElementTable* element_table);
+          GraphElementTable* element_table,
+      absl::Status& status);
 
   absl::string_view label_expression() const final { return label_expression_; }
 
@@ -151,7 +153,8 @@ class QueryableGraphDynamicProperties
       googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
       const QueryablePropertyGraph* property_graph,
       const google::spanner::emulator::backend::PropertyGraph::
-          GraphElementTable* element_table);
+          GraphElementTable* element_table,
+      absl::Status& status);
 
   absl::string_view properties_expression() const final {
     return properties_expression_;
@@ -176,7 +179,8 @@ class QueryableGraphElementTableInternal {
       googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
       const QueryablePropertyGraph* property_graph,
       const google::spanner::emulator::backend::PropertyGraph::
-          GraphElementTable* element_table);
+          GraphElementTable* element_table,
+      absl::Status& status);
 
   std::string Name() const {
     if (!wrapped_element_table_->alias().empty()) {
@@ -257,7 +261,8 @@ class QueryableGraphNodeTable : public googlesql::GraphNodeTable {
                           googlesql::TypeFactory* type_factory,
                           const QueryablePropertyGraph* property_graph,
                           const google::spanner::emulator::backend::
-                              PropertyGraph::GraphElementTable* node_table);
+                              PropertyGraph::GraphElementTable* node_table,
+      absl::Status& status);
 
   Kind kind() const override { return Kind::kNode; }
   std::string Name() const override { return element_table_internals_->Name(); }
@@ -330,7 +335,8 @@ class QueryableGraphNodeTableReference
       const google::spanner::emulator::backend::PropertyGraph::
           GraphElementTable::GraphNodeReference* wrapped_node_reference,
       const google::spanner::emulator::backend::PropertyGraph::
-          GraphElementTable* wrapped_edge_table);
+          GraphElementTable* wrapped_edge_table,
+      absl::Status& status);
 
   const googlesql::GraphNodeTable* GetReferencedNodeTable() const override;
 
@@ -356,7 +362,8 @@ class QueryableGraphEdgeTable : public googlesql::GraphEdgeTable {
                           googlesql::TypeFactory* type_factory,
                           const QueryablePropertyGraph* property_graph,
                           const google::spanner::emulator::backend::
-                              PropertyGraph::GraphElementTable* edge_table);
+                              PropertyGraph::GraphElementTable* edge_table,
+      absl::Status& status);
 
   Kind kind() const override { return Kind::kEdge; }
   std::string Name() const override { return element_table_internals_->Name(); }
@@ -435,38 +442,11 @@ class QueryableGraphEdgeTable : public googlesql::GraphEdgeTable {
 
 class QueryablePropertyGraph : public googlesql::PropertyGraph {
  public:
-  QueryablePropertyGraph(
+  // Fails if the graph does not fit the tables and views of the catalog.
+  static absl::StatusOr<std::unique_ptr<const QueryablePropertyGraph>> Create(
       googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
       const google::spanner::emulator::backend::PropertyGraph*
-          wrapped_property_graph)
-      : wrapped_property_graph_(wrapped_property_graph) {
-    for (const auto& label : wrapped_property_graph->Labels()) {
-      labels_[label.name] =
-          std::make_unique<QueryableGraphElementLabel>(this, &label);
-    }
-    for (const auto& property_decl :
-         wrapped_property_graph->PropertyDeclarations()) {
-      property_declarations_[property_decl.name] =
-          std::make_unique<QueryableGraphPropertyDeclaration>(
-              this, catalog, type_factory, &property_decl);
-    }
-    for (const auto& node_table : wrapped_property_graph->NodeTables()) {
-      node_tables_[node_table.name()] =
-          std::make_unique<QueryableGraphNodeTable>(catalog, type_factory, this,
-                                                    &node_table);
-      if (!node_table.alias().empty()) {
-        alias_to_name_map_[node_table.alias()] = node_table.name();
-      }
-    }
-    for (const auto& edge_table : wrapped_property_graph_->EdgeTables()) {
-      edge_tables_[edge_table.name()] =
-          std::make_unique<QueryableGraphEdgeTable>(catalog, type_factory, this,
-                                                    &edge_table);
-      if (!edge_table.alias().empty()) {
-        alias_to_name_map_[edge_table.alias()] = edge_table.name();
-      }
-    }
-  }
+          wrapped_property_graph);
 
   googlesql::Catalog* catalog() const { return catalog_; }
   std::string Name() const override { return wrapped_property_graph_->Name(); }
@@ -525,8 +505,8 @@ class QueryablePropertyGraph : public googlesql::PropertyGraph {
     return absl::NotFoundError(absl::StrCat("Element table not found: ", name));
   }
 
-  // Fails fatally if a property definition cannot be analyzed.
-  void CheckDefinitions() const;
+  // Analyzes all property definitions, which queries do when they use one.
+  absl::Status ValidateDefinitions() const;
 
   absl::Status GetNodeTables(
       absl::flat_hash_set<const googlesql::GraphNodeTable*>& output)
@@ -565,6 +545,41 @@ class QueryablePropertyGraph : public googlesql::PropertyGraph {
   }
 
  private:
+  // Reports errors in `status`. The graph must not be used then.
+  QueryablePropertyGraph(
+      googlesql::Catalog* catalog, googlesql::TypeFactory* type_factory,
+      const google::spanner::emulator::backend::PropertyGraph*
+          wrapped_property_graph,
+      absl::Status& status)
+      : wrapped_property_graph_(wrapped_property_graph) {
+    for (const auto& label : wrapped_property_graph->Labels()) {
+      labels_[label.name] =
+          std::make_unique<QueryableGraphElementLabel>(this, &label);
+    }
+    for (const auto& property_decl :
+         wrapped_property_graph->PropertyDeclarations()) {
+      property_declarations_[property_decl.name] =
+          std::make_unique<QueryableGraphPropertyDeclaration>(
+              this, catalog, type_factory, &property_decl, status);
+    }
+    for (const auto& node_table : wrapped_property_graph->NodeTables()) {
+      node_tables_[node_table.name()] =
+          std::make_unique<QueryableGraphNodeTable>(catalog, type_factory, this,
+                                                    &node_table, status);
+      if (!node_table.alias().empty()) {
+        alias_to_name_map_[node_table.alias()] = node_table.name();
+      }
+    }
+    for (const auto& edge_table : wrapped_property_graph_->EdgeTables()) {
+      edge_tables_[edge_table.name()] =
+          std::make_unique<QueryableGraphEdgeTable>(catalog, type_factory, this,
+                                                    &edge_table, status);
+      if (!edge_table.alias().empty()) {
+        alias_to_name_map_[edge_table.alias()] = edge_table.name();
+      }
+    }
+  }
+
   // The catalog to which this property graph belongs. Not owned.
   googlesql::Catalog* catalog_;
   const google::spanner::emulator::backend::PropertyGraph* const

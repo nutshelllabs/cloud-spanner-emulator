@@ -1304,6 +1304,52 @@ absl::Status PropertyGraphNotFound(absl::string_view property_graph_name) {
       absl::StrCat("Property Graph `", property_graph_name, "` not found."));
 }
 
+absl::Status PropertyGraphInNamedSchema(absl::string_view property_graph_name) {
+  return absl::Status(
+      absl::StatusCode::kInvalidArgument,
+      absl::StrCat("Property Graph `", property_graph_name,
+                   "` cannot be created in a named schema."));
+}
+
+absl::Status DropObjectUsedByPropertyGraph(absl::string_view object_kind,
+                                           absl::string_view object_name,
+                                           absl::string_view graph_names) {
+  return absl::Status(
+      absl::StatusCode::kFailedPrecondition,
+      absl::Substitute("Cannot drop $0 $1 because it is used by the property "
+                       "graph(s) $2",
+                       object_kind, object_name, graph_names));
+}
+
+absl::Status DropColumnUsedByPropertyGraph(absl::string_view column_name,
+                                           absl::string_view table_name,
+                                           absl::string_view graph_names) {
+  return absl::Status(
+      absl::StatusCode::kFailedPrecondition,
+      absl::Substitute("Cannot drop column $0 from the table $1 because it is "
+                       "used by the property graph(s) $2",
+                       column_name, table_name, graph_names));
+}
+
+absl::Status AlterColumnUsedByPropertyGraph(absl::string_view column_name,
+                                            absl::string_view table_name,
+                                            absl::string_view graph_names) {
+  return absl::Status(
+      absl::StatusCode::kFailedPrecondition,
+      absl::Substitute("Cannot change the type of column $0 of the table $1 "
+                       "because it is used by the property graph(s) $2",
+                       column_name, table_name, graph_names));
+}
+
+absl::Status SchemaChangeBreaksPropertyGraph(absl::string_view graph_names,
+                                             absl::string_view reason) {
+  return absl::Status(
+      absl::StatusCode::kFailedPrecondition,
+      absl::Substitute("Cannot apply the schema change because the property "
+                       "graph(s) $0 would no longer be valid: $1",
+                       graph_names, reason));
+}
+
 absl::Status PropertyGraphDuplicateLabel(absl::string_view property_graph_name,
                                          std::string_view label_name) {
   return absl::Status(absl::StatusCode::kInvalidArgument,

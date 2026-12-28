@@ -15,6 +15,7 @@
 //
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -116,6 +117,138 @@ TEST_F(PropertyGraphSchemaChangesTest, AViewReadsTheRecreatedGraph) {
 
   GOOGLESQL_ASSERT_OK(UpdateSchema({kNamesGraph}).status());
   EXPECT_THAT(Query(kViewQuery), IsOkAndHoldsRows({{1, "Margaret"}}));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, ADroppedIndexLeavesTheGraphAlone) {
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE INDEX PersonByLowerName ON Person(LOWER(Name))",
+                    "CREATE OR REPLACE PROPERTY GRAPH People NODE TABLES "
+                    "(Person KEY (Id) LABEL Person PROPERTIES ALL COLUMNS)"})
+          .status());
+  GOOGLESQL_ASSERT_OK(UpdateSchema({"DROP INDEX PersonByLowerName"}).status());
+  EXPECT_THAT(Query("SELECT 1"), IsOkAndHoldsRows({{1}}));
+  EXPECT_THAT(Query(kGraphQuery), IsOkAndHoldsRows({{1, "Margaret"}}));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, ChangesThatBreakAGraphAreRefused) {
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE VIEW Names SQL SECURITY INVOKER AS "
+                    "SELECT p.Id, p.Name FROM Person p",
+                    "CREATE PROPERTY GRAPH NameGraph NODE TABLES "
+                    "(Names KEY (Id) LABEL Name PROPERTIES (Id, Name))",
+                    "CREATE TABLE Pet (Id INT64, Kind STRING(MAX)) "
+                    "PRIMARY KEY (Id)",
+                    "CREATE PROPERTY GRAPH Pets NODE TABLES (Pet KEY (Id))"})
+          .status());
+  const std::vector<std::pair<std::string, std::string>> changes = {
+      {"DROP TABLE Pet",
+       "Cannot drop table Pet because it is used by the property graph(s) "
+       "Pets"},
+      {"ALTER TABLE Pet DROP COLUMN Kind",
+       "Cannot drop column Kind from the table Pet because it is used by the "
+       "property graph(s) Pets"},
+      {"ALTER TABLE Pet ALTER COLUMN Kind BYTES(MAX)",
+       "Cannot change the type of column Kind of the table Pet because it is "
+       "used by the property graph(s) Pets"},
+      {"ALTER TABLE Pet RENAME TO Animal", "property graph(s) Pets"},
+      {"DROP VIEW Names",
+       "Cannot drop view Names because it is used by the property graph(s) "
+       "NameGraph"},
+      {"CREATE OR REPLACE VIEW Names SQL SECURITY INVOKER AS "
+       "SELECT p.Id FROM Person p",
+       "property graph(s) NameGraph"},
+  };
+  for (const auto& [change, message] : changes) {
+    EXPECT_THAT(UpdateSchema({change}),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr(message)))
+        << change;
+    EXPECT_THAT(Query("SELECT 1"), IsOkAndHoldsRows({{1}})) << change;
+  }
+  EXPECT_THAT(Query("SELECT * FROM GRAPH_TABLE(NameGraph MATCH (n) "
+                    "RETURN n.Id, n.Name)"),
+              IsOkAndHoldsRows({{1, "Margaret"}}));
+
+  // Fixing the graph later in the same request comes too late.
+  EXPECT_THAT(UpdateSchema({"ALTER TABLE Pet DROP COLUMN Kind",
+                            "DROP PROPERTY GRAPH Pets"}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, AGraphCannotBeInANamedSchema) {
+  EXPECT_THAT(UpdateSchema({"CREATE SCHEMA app",
+                            "CREATE PROPERTY GRAPH `app.People` "
+                            "NODE TABLES (Person KEY (Id))"}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(Query("SELECT 1"), IsOkAndHoldsRows({{1}}));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, AGraphUsesTablesOfANamedSchema) {
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE SCHEMA app",
+                    "CREATE TABLE app.Pet (Id INT64, Kind STRING(MAX), "
+                    "Age INT64) PRIMARY KEY (Id)",
+                    "CREATE PROPERTY GRAPH Pets NODE TABLES (app.Pet AS Pet "
+                    "KEY (Id) LABEL Pet PROPERTIES (Id, Kind))"})
+          .status());
+  EXPECT_THAT(UpdateSchema({"ALTER TABLE app.Pet DROP COLUMN Kind"}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("property graph(s) Pets")));
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"ALTER TABLE app.Pet DROP COLUMN Age"}).status());
+  GOOGLESQL_ASSERT_OK(
+      CommitDml({"INSERT INTO app.Pet (Id, Kind) VALUES (1, 'cat')"}).status());
+  EXPECT_THAT(Query("SELECT * FROM GRAPH_TABLE(Pets MATCH (p:Pet) "
+                    "RETURN p.Id, p.Kind)"),
+              IsOkAndHoldsRows({{1, "cat"}}));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, ChangesTheGraphDoesNotNoticeWork) {
+  // No graph uses the column.
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"ALTER TABLE Person DROP COLUMN Nickname",
+                    "ALTER TABLE Person ALTER COLUMN Name STRING(100)"})
+          .status());
+  EXPECT_THAT(Query(kGraphQuery), IsOkAndHoldsRows({{1, "Margaret"}}));
+
+  // The graph lets go of the column first.
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"ALTER TABLE Person ADD COLUMN Title STRING(MAX)",
+                    "CREATE OR REPLACE PROPERTY GRAPH People NODE TABLES "
+                    "(Person KEY (Id) LABEL Person PROPERTIES (Id))",
+                    "ALTER TABLE Person DROP COLUMN Name"})
+          .status());
+  EXPECT_THAT(
+      Query("SELECT * FROM GRAPH_TABLE(People MATCH (p:Person) RETURN p.Id)"),
+      IsOkAndHoldsRows({{1}}));
+
+  // The graph goes away and comes back.
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"DROP PROPERTY GRAPH People", "DROP TABLE Person",
+                    "CREATE TABLE Person (Id INT64, Name STRING(MAX)) "
+                    "PRIMARY KEY (Id)",
+                    kNamesGraph})
+          .status());
+  EXPECT_THAT(Query(kGraphQuery), IsOkAndHoldsRows({}));
+}
+
+TEST_F(PropertyGraphSchemaChangesTest, AViewCanBeReplacedBeforeItsGraph) {
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE VIEW Names SQL SECURITY INVOKER AS "
+                    "SELECT p.Id, p.Name FROM Person p",
+                    "CREATE PROPERTY GRAPH NameGraph NODE TABLES "
+                    "(Names KEY (Id) LABEL Name PROPERTIES (Id, Name))"})
+          .status());
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE OR REPLACE VIEW Names SQL SECURITY INVOKER AS "
+                    "SELECT p.Id, p.Name, p.Nickname FROM Person p",
+                    "CREATE OR REPLACE PROPERTY GRAPH NameGraph NODE TABLES "
+                    "(Names KEY (Id) LABEL Name "
+                    "PROPERTIES (Id, Name, Nickname))"})
+          .status());
+  EXPECT_THAT(Query("SELECT * FROM GRAPH_TABLE(NameGraph MATCH (n) "
+                    "RETURN n.Name, n.Nickname)"),
+              IsOkAndHoldsRows({{"Margaret", "Peggy"}}));
 }
 
 }  // namespace

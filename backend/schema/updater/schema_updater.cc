@@ -69,6 +69,8 @@
 #include "backend/query/analyzer_options.h"
 #include "backend/query/catalog.h"
 #include "backend/query/function_catalog.h"
+#include "backend/query/queryable_property_graph.h"
+#include "backend/query/queryable_table.h"
 #include "backend/schema/backfills/change_stream_backfill.h"
 #include "backend/schema/backfills/column_value_backfill.h"
 #include "backend/schema/backfills/index_backfill.h"
@@ -749,6 +751,10 @@ class SchemaUpdaterImpl {
       const database_api::DatabaseDialect& dialect);
   absl::Status DropPropertyGraph(
       const ddl::DropPropertyGraph& ddl_drop_property_graph);
+  // Refuses a statement that leaves a property graph without a table, view or
+  // column it uses. `latest_schema_` is the schema before the statement.
+  absl::Status CheckPropertyGraphs(const Schema& new_schema);
+  bool may_break_property_graphs_ = true;
   absl::Status PopulatePropertyGraph(
       const ddl::CreatePropertyGraph& ddl_create_property_graph,
       const googlesql::ResolvedCreatePropertyGraphStmt* graph_stmt,
@@ -935,6 +941,9 @@ SchemaUpdaterImpl::ApplyDDLStatement(
   GOOGLESQL_ASSIGN_OR_RETURN(std::unique_ptr<ddl::DDLStatement> ddl_statement,
                    ParseDDLByDialect(statement, dialect));
   GOOGLESQL_RETURN_IF_ERROR(ValidateDdlStatement(*ddl_statement, dialect));
+  // A new table or index takes nothing away from a property graph.
+  may_break_property_graphs_ = !ddl_statement->has_create_table() &&
+                               !ddl_statement->has_create_index();
   // Apply the statement to the schema graph.
   auto proto_bundle = latest_schema_->proto_bundle();
   switch (ddl_statement->statement_case()) {
@@ -1331,6 +1340,10 @@ SchemaUpdaterImpl::ApplyDDLStatements(
       continue;
     }
 
+    if (may_break_property_graphs_) {
+      GOOGLESQL_RETURN_IF_ERROR(CheckPropertyGraphs(*new_schema));
+    }
+
     // We save every schema snapshot as verifiers/backfillers from the
     // current/next statement may need to refer to the previous/current
     // schema snapshots.
@@ -1358,6 +1371,83 @@ SchemaUpdaterImpl::ApplyDDLStatements(
   }
 
   return pending_work;
+}
+
+absl::Status SchemaUpdaterImpl::CheckPropertyGraphs(const Schema& new_schema) {
+  if (new_schema.property_graphs().empty()) {
+    return absl::OkStatus();
+  }
+  FunctionCatalog function_catalog(
+      type_factory_,
+      /*catalog_name=*/kCloudSpannerEmulatorFunctionCatalogName, &new_schema);
+  Catalog catalog(&new_schema, &function_catalog, type_factory_,
+                  MakeGoogleSqlAnalyzerOptions(new_schema.default_time_zone()));
+
+  const PropertyGraph* broken_graph = nullptr;
+  absl::Status reason;
+  std::vector<std::string> broken_graph_names;
+  for (const PropertyGraph* graph : new_schema.property_graphs()) {
+    auto queryable_graph =
+        QueryablePropertyGraph::Create(&catalog, type_factory_, graph);
+    absl::Status status = queryable_graph.ok()
+                              ? (*queryable_graph)->ValidateDefinitions()
+                              : queryable_graph.status();
+    if (status.ok()) {
+      continue;
+    }
+    if (broken_graph == nullptr) {
+      broken_graph = graph;
+      reason = status;
+    }
+    broken_graph_names.push_back(graph->Name());
+  }
+  if (broken_graph == nullptr) {
+    return absl::OkStatus();
+  }
+
+  // Name what the statement took away from the graph.
+  const std::string graph_names = absl::StrJoin(broken_graph_names, ", ");
+  std::vector<std::string> source_names;
+  for (const auto* element_tables :
+       {&broken_graph->NodeTables(), &broken_graph->EdgeTables()}) {
+    for (const auto& element_table : *element_tables) {
+      source_names.push_back(element_table.name());
+    }
+  }
+  for (const std::string& name : source_names) {
+    if (latest_schema_->FindView(name) != nullptr) {
+      if (new_schema.FindView(name) == nullptr) {
+        return error::DropObjectUsedByPropertyGraph("view", name, graph_names);
+      }
+      continue;
+    }
+    const Table* old_table = latest_schema_->FindTable(name);
+    if (old_table == nullptr) {
+      continue;
+    }
+    const Table* new_table = new_schema.FindTable(name);
+    if (new_table == nullptr) {
+      const bool renamed = absl::c_any_of(
+          new_schema.tables(),
+          [&](const Table* table) { return table->id() == old_table->id(); });
+      if (renamed) {
+        continue;
+      }
+      return error::DropObjectUsedByPropertyGraph("table", name, graph_names);
+    }
+    for (const Column* old_column : old_table->columns()) {
+      const Column* new_column = new_table->FindColumn(old_column->Name());
+      if (new_column == nullptr) {
+        return error::DropColumnUsedByPropertyGraph(old_column->Name(), name,
+                                                    graph_names);
+      }
+      if (!new_column->GetType()->Equals(old_column->GetType())) {
+        return error::AlterColumnUsedByPropertyGraph(old_column->Name(), name,
+                                                     graph_names);
+      }
+    }
+  }
+  return error::SchemaChangeBreaksPropertyGraph(graph_names, reason.message());
 }
 
 template <typename Modifier>
@@ -7367,6 +7457,9 @@ std::string SchemaUpdaterImpl::GetTimeZone() const {
 absl::Status SchemaUpdaterImpl::CreatePropertyGraph(
     const ddl::CreatePropertyGraph& ddl_create_property_graph,
     const database_api::DatabaseDialect& dialect) {
+  if (SDLObjectName::IsFullyQualifiedName(ddl_create_property_graph.name())) {
+    return error::PropertyGraphInNamedSchema(ddl_create_property_graph.name());
+  }
   const PropertyGraph* existing_graph =
       latest_schema_->FindPropertyGraph(ddl_create_property_graph.name());
 
@@ -7472,6 +7565,21 @@ absl::Status SetNodeReference(
   return absl::OkStatus();
 }
 
+// The hidden columns of expression indexes come and go with their index, so
+// PROPERTIES ALL COLUMNS must not turn them into properties.
+bool IsInjectedColumn(const googlesql::ResolvedGraphElementTable* element,
+                      const std::string& property_name) {
+  const googlesql::Table* table =
+      element->input_scan()->GetAs<googlesql::ResolvedTableScan>()->table();
+  if (!table->Is<QueryableTable>()) {
+    return false;
+  }
+  const Column* column =
+      table->GetAs<QueryableTable>()->wrapped_table()->FindColumn(
+          property_name);
+  return column != nullptr && column->is_expression_index_injected_column();
+}
+
 absl::Status SchemaUpdaterImpl::AddGraphElementTable(
     const googlesql::ResolvedGraphElementTable* element, bool is_node,
     PropertyGraph::Builder* graph_builder) {
@@ -7490,6 +7598,10 @@ absl::Status SchemaUpdaterImpl::AddGraphElementTable(
     new_element_table.add_label_name(label);
   }
   for (const auto& property_definition : element->property_definition_list()) {
+    if (IsInjectedColumn(element,
+                         property_definition->property_declaration_name())) {
+      continue;
+    }
     new_element_table.add_property_definition(
         property_definition->property_declaration_name(),
         property_definition->sql());
@@ -7630,8 +7742,23 @@ absl::Status SchemaUpdaterImpl::PopulatePropertyGraph(
   graph_builder->set_name(ddl_create_property_graph.name());
   graph_builder->set_ddl_body(ddl_create_property_graph.ddl_body());
 
+  auto is_injected = [&](const std::string& property_name) {
+    for (const auto* element_tables :
+         {&graph_stmt->node_table_list(), &graph_stmt->edge_table_list()}) {
+      for (const auto& element : *element_tables) {
+        if (IsInjectedColumn(element.get(), property_name)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   // Property declarations.
   for (const auto& property : graph_stmt->property_declaration_list()) {
+    if (is_injected(property->name())) {
+      continue;
+    }
     PropertyGraph::PropertyDeclaration property_declaration;
     property_declaration.name = property->name();
     property_declaration.type = property->type()->TypeName(
@@ -7645,7 +7772,9 @@ absl::Status SchemaUpdaterImpl::PopulatePropertyGraph(
     label_declaration.name = label->name();
     for (const auto& property_declaration_name :
          label->property_declaration_name_list()) {
-      label_declaration.property_names.insert(property_declaration_name);
+      if (!is_injected(property_declaration_name)) {
+        label_declaration.property_names.insert(property_declaration_name);
+      }
     }
     graph_builder->add_label(label_declaration);
   }

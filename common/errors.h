@@ -506,6 +506,18 @@ absl::Status MlFieldTypeMismatch(absl::string_view field_name,
 absl::Status TooManyPropertyGraphsPerDatabase(absl::string_view graph_name,
                                               int64_t limit);
 absl::Status PropertyGraphNotFound(absl::string_view property_graph_name);
+absl::Status PropertyGraphInNamedSchema(absl::string_view property_graph_name);
+absl::Status DropObjectUsedByPropertyGraph(absl::string_view object_kind,
+                                           absl::string_view object_name,
+                                           absl::string_view graph_names);
+absl::Status DropColumnUsedByPropertyGraph(absl::string_view column_name,
+                                           absl::string_view table_name,
+                                           absl::string_view graph_names);
+absl::Status AlterColumnUsedByPropertyGraph(absl::string_view column_name,
+                                            absl::string_view table_name,
+                                            absl::string_view graph_names);
+absl::Status SchemaChangeBreaksPropertyGraph(absl::string_view graph_names,
+                                             absl::string_view reason);
 absl::Status PropertyGraphDuplicateLabel(absl::string_view property_graph_name,
                                          std::string_view label_name);
 absl::Status PropertyGraphDuplicatePropertyDeclaration(
