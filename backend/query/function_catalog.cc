@@ -858,7 +858,7 @@ std::unique_ptr<googlesql::Function> FunctionCatalog::GetPGToCharFunction(
   // Defines the function as a lambda, so it has access to the schema.
   auto initialize_pg_timezone = [&]() {
     std::string default_time_zone = latest_schema_ != nullptr
-                                        ? latest_schema_->default_time_zone()
+                                        ? GetLatestSchema()->default_time_zone()
                                         : kDefaultTimeZone;
     absl::Status status = postgres_translator::interfaces::InitPGTimezone(
         default_time_zone.c_str());
@@ -907,7 +907,7 @@ std::unique_ptr<googlesql::Function> FunctionCatalog::GetPGExtractFunction(
   // Defines the function as a lambda, so it has access to the schema.
   auto initialize_pg_timezone = [&]() {
     std::string default_time_zone = latest_schema_ != nullptr
-                                        ? latest_schema_->default_time_zone()
+                                        ? GetLatestSchema()->default_time_zone()
                                         : kDefaultTimeZone;
     absl::Status status = postgres_translator::interfaces::InitPGTimezone(
         default_time_zone.c_str());
@@ -943,7 +943,7 @@ FunctionCatalog::GetPGCastToTimestampFunction(const std::string& catalog_name) {
   // Defines the function as a lambda, so it has access to the schema.
   auto initialize_pg_timezone = [&]() {
     std::string default_time_zone = latest_schema_ != nullptr
-                                        ? latest_schema_->default_time_zone()
+                                        ? GetLatestSchema()->default_time_zone()
                                         : kDefaultTimeZone;
     absl::Status status = postgres_translator::interfaces::InitPGTimezone(
         default_time_zone.c_str());
@@ -977,7 +977,7 @@ std::unique_ptr<googlesql::Function> FunctionCatalog::GetPGCastToStringFunction(
   // Defines the function as a lambda, so it has access to the schema.
   auto initialize_pg_timezone = [&]() {
     std::string default_time_zone = latest_schema_ != nullptr
-                                        ? latest_schema_->default_time_zone()
+                                        ? GetLatestSchema()->default_time_zone()
                                         : kDefaultTimeZone;
     absl::Status status = postgres_translator::interfaces::InitPGTimezone(
         default_time_zone.c_str());
@@ -1012,7 +1012,7 @@ std::unique_ptr<googlesql::Function> FunctionCatalog::GetPGDateTruncFunction(
   // Defines the function as a lambda, so it has access to the schema.
   auto initialize_pg_timezone = [&]() {
     std::string default_time_zone = latest_schema_ != nullptr
-                                        ? latest_schema_->default_time_zone()
+                                        ? GetLatestSchema()->default_time_zone()
                                         : kDefaultTimeZone;
     absl::Status status = postgres_translator::interfaces::InitPGTimezone(
         default_time_zone.c_str());
@@ -1063,7 +1063,7 @@ FunctionCatalog::GetInternalSequenceStateFunction(
     }
 
     std::string sequence_name;
-    if (latest_schema_->dialect() ==
+    if (GetLatestSchema()->dialect() ==
         database_api::DatabaseDialect::POSTGRESQL) {
       sequence_name = args[0].string_value();
     } else {
@@ -1072,7 +1072,7 @@ FunctionCatalog::GetInternalSequenceStateFunction(
           std::string(absl::StripPrefix(args[0].string_value(), "_sequence_"));
     }
     const backend::Sequence* sequence =
-        latest_schema_->FindSequence(sequence_name);
+        GetLatestSchema()->FindSequence(sequence_name);
     if (sequence == nullptr) {
       return error::SequenceNotFound(sequence_name);
     }
@@ -1124,7 +1124,7 @@ FunctionCatalog::GetTableColumnIdentityStateFunction(
     std::string full_table_name =
         schema_name.empty() ? table_name
                             : absl::StrCat(schema_name, ".", table_name);
-    const Table* table = latest_schema_->FindTable(full_table_name);
+    const Table* table = GetLatestSchema()->FindTable(full_table_name);
     if (table == nullptr) {
       return error::TableNotFoundInIdentityFunction(full_table_name);
     }
@@ -1172,7 +1172,7 @@ FunctionCatalog::GetNextSequenceValueFunction(const std::string& catalog_name) {
     }
 
     std::string sequence_name;
-    if (latest_schema_->dialect() ==
+    if (GetLatestSchema()->dialect() ==
         database_api::DatabaseDialect::POSTGRESQL) {
       sequence_name =
           GetFullyQualifiedNameFromPgLiteral(args[0].string_value());
@@ -1182,7 +1182,7 @@ FunctionCatalog::GetNextSequenceValueFunction(const std::string& catalog_name) {
           std::string(absl::StripPrefix(args[0].string_value(), "_sequence_"));
     }
     const backend::Sequence* sequence =
-        latest_schema_->FindSequence(sequence_name);
+        GetLatestSchema()->FindSequence(sequence_name);
     if (sequence == nullptr) {
       return error::SequenceNotFound(sequence_name);
     }

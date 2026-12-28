@@ -136,7 +136,7 @@ func (gw *Gateway) Run() {
 	// Terminate the gateway server if the grpc server is terminated.
 	go func() {
 		cmd.Wait()
-		log.Println("Shutting down gateway server since grpc server is terminated.")
+		log.Printf("Shutting down gateway server since grpc server is terminated: %v.", cmd.ProcessState)
 		os.Exit(cmd.ProcessState.ExitCode())
 	}()
 

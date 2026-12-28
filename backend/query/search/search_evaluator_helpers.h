@@ -25,9 +25,11 @@
 #include <vector>
 
 #include "googlesql/public/value.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "backend/query/search/SearchQueryParserTree.h"
 
 // Define the helper classes that paricipate in search evaluation.
@@ -112,12 +114,15 @@ class SearchQueryCache {
     return instance_;
   }
 
-  absl::StatusOr<SimpleNode*> GetParsedQuery(const std::string& query_string);
+  absl::StatusOr<SimpleNode*> GetParsedQuery(const std::string& query_string)
+      ABSL_LOCKS_EXCLUDED(mu_);
 
  private:
   SearchQueryCache() = default;
 
-  absl::flat_hash_map<std::string, std::unique_ptr<SimpleNode>> query_cache_;
+  absl::Mutex mu_;
+  absl::flat_hash_map<std::string, std::unique_ptr<SimpleNode>> query_cache_
+      ABSL_GUARDED_BY(mu_);
 };
 
 class PhraseMatcher {

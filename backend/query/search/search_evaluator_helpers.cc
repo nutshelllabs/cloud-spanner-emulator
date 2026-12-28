@@ -84,6 +84,7 @@ absl::StatusOr<TokenMap> SearchHelper::BuildTokenMap(
 
 absl::StatusOr<SimpleNode*> SearchQueryCache::GetParsedQuery(
     const std::string& query_string) {
+  absl::MutexLock lock(mu_);
   if (query_cache_.find(query_string) == query_cache_.end()) {
     RQueryParser parser(query_string);
     GOOGLESQL_RETURN_IF_ERROR(parser.Parse());

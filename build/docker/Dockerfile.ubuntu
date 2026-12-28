@@ -111,8 +111,9 @@ RUN --mount=type=cache,id=bazel-amd64,target=/root/.cache/bazel        \
     mkdir out && cp bazel-bin/binaries/emulator_main out/emulator_main      && \
     cp bazel-bin/binaries/gateway_main_/gateway_main out/gateway_main
 
-# Generate licenses file.
-RUN for file in $(find -L bazel-src/external                               \
+# Generate licenses file. bazel-src is a link into the cache.
+RUN --mount=type=cache,id=bazel-amd64,target=/root/.cache/bazel        \
+    for file in $(find -L bazel-src/external                               \
                        -name "LICENSE" -o -name "COPYING")                   ; \
     do                                                                         \
       echo "----"                                                            ; \

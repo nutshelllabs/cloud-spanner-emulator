@@ -17,6 +17,7 @@
 #ifndef THIRD_PARTY_CLOUD_SPANNER_EMULATOR_BACKEND_QUERY_FUNCTION_CATALOG_H_
 #define THIRD_PARTY_CLOUD_SPANNER_EMULATOR_BACKEND_QUERY_FUNCTION_CATALOG_H_
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -134,7 +135,7 @@ class FunctionCatalog {
       schema_functions_;
   // A pointer to the latest schema, since some functions need to access it
   // (e.g. sequence functions).
-  const backend::Schema* latest_schema_;
+  std::atomic<const backend::Schema*> latest_schema_;
 };
 
 }  // namespace backend

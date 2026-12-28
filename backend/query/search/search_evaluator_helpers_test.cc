@@ -17,6 +17,7 @@
 #include "backend/query/search/search_evaluator_helpers.h"
 
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "gtest/gtest.h"
 #include "googlesql/base/testing/status_matchers.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "backend/query/search/tokenizer.h"
@@ -63,6 +65,19 @@ TEST(SearchQueryCacheTest, GetParsedQuery) {
       SearchQueryCache::GetInstance()->GetParsedQuery("google spanner");
   GOOGLESQL_EXPECT_OK(result.status());
   EXPECT_NE(result.value(), nullptr);
+}
+
+TEST(SearchQueryCacheTest, ParallelQueries) {
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 16; ++i) {
+    threads.emplace_back([i] {
+      for (int j = 0; j < 1000; ++j) {
+        GOOGLESQL_EXPECT_OK(SearchQueryCache::GetInstance()->GetParsedQuery(
+            absl::StrCat("query", i, " word", j)));
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
 }
 
 TEST(SearchQueryCacheTest, FailedToParseQuery) {
