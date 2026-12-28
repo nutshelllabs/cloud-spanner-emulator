@@ -504,18 +504,25 @@ absl::Status Catalog::FindConversion(
 absl::Status Catalog::GetPropertyGraph(std::string_view name,
                                        const googlesql::PropertyGraph*& graph,
                                        const FindOptions& options) {
-  if (auto it = property_graphs_.find(std::string(name));
-      it != property_graphs_.end()) {
-    graph = it->second.get();
-    return absl::OkStatus();
+  {
+    absl::MutexLock lock(mu_);
+    if (auto it = property_graphs_.find(std::string(name));
+        it != property_graphs_.end()) {
+      graph = it->second.get();
+      return absl::OkStatus();
+    }
   }
   for (const auto* schema_graph : schema_->property_graphs()) {
     if (absl::EqualsIgnoreCase(schema_graph->Name(), name)) {
       GOOGLESQL_ASSIGN_OR_RETURN(
           auto built_graph,
           QueryablePropertyGraph::Create(this, type_factory_, schema_graph));
-      graph = built_graph.get();
-      property_graphs_[schema_graph->Name()] = std::move(built_graph);
+      // Building the graph looks up tables in this catalog, so the lock is only
+      // taken here. Another thread may have been faster.
+      absl::MutexLock lock(mu_);
+      auto& entry = property_graphs_[schema_graph->Name()];
+      if (entry == nullptr) entry = std::move(built_graph);
+      graph = entry.get();
       return absl::OkStatus();
     }
   }

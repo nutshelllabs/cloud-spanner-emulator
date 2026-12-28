@@ -122,6 +122,9 @@ constexpr absl::string_view kHintJoinTypeNestedLoopDeprecated = "loop_join";
 // Emulator-specific hints that can be used to set QueryEngineOptions.
 constexpr absl::string_view kEmulatorQueryEngineHintPrefix = "spanner_emulator";
 
+// The qualifier that HintRewriter gives to query planner hints.
+constexpr absl::string_view kNoopHintPrefix = "spanner_emulator_noop";
+
 // Emulator-specific hint to ignore unknown spanner and emulator hints.
 constexpr absl::string_view kHintIgnoreUnknownHints = "ignore_unknown_hints";
 
@@ -243,6 +246,7 @@ absl::Status QueryValidator::ValidateHintOptions(
   // Process the hints for the node, using maps to keep track of them.
   absl::flat_hash_map<absl::string_view, googlesql::Value> hint_map;
   absl::flat_hash_map<absl::string_view, googlesql::Value> emulator_hint_map;
+  absl::flat_hash_map<absl::string_view, googlesql::Value> companion_hint_map;
   for (const googlesql::ResolvedOption* hint : options) {
     if (absl::EqualsIgnoreCase(hint->qualifier(),
                                kSpannerQueryEngineHintPrefix) ||
@@ -275,6 +279,13 @@ absl::Status QueryValidator::ValidateHintOptions(
       GOOGLESQL_RETURN_IF_ERROR(CollectHintsForNode(hint, &emulator_hint_map));
       hint->value()->MarkFieldsAccessed();
     } else {
+      // HintRewriter hides JOIN_METHOD from the reference evaluator. It still
+      // tells whether a HASH_JOIN_BUILD_SIDE next to it is allowed.
+      if (hint->qualifier() == kNoopHintPrefix &&
+          hint->value()->Is<googlesql::ResolvedLiteral>()) {
+        companion_hint_map[hint->name()] =
+            hint->value()->GetAs<googlesql::ResolvedLiteral>()->value();
+      }
       // Ignore hints intended for other engines. Mark the value used so an
       // 'Unimplemented' error is not raised.
       hint->value()->MarkFieldsAccessed();
@@ -282,9 +293,10 @@ absl::Status QueryValidator::ValidateHintOptions(
     }
   }
 
+  companion_hint_map.insert(hint_map.begin(), hint_map.end());
   for (const auto& [hint_name, hint_value] : hint_map) {
-    GOOGLESQL_RETURN_IF_ERROR(
-        CheckHintValue(hint_name, hint_value, node_kind, hint_map));
+    GOOGLESQL_RETURN_IF_ERROR(CheckHintValue(hint_name, hint_value, node_kind,
+                                             companion_hint_map));
   }
 
   GOOGLESQL_RETURN_IF_ERROR(ExtractSpannerOptionsForNode(hint_map));
@@ -522,7 +534,8 @@ absl::Status QueryValidator::CheckHintValue(
         // consider it here if it is a string.
         const googlesql::Value* join_value =
             FindHintIgnoreCase(hint_map, join_hint);
-        if (join_value != nullptr && join_value->type()->IsString() &&
+        if (join_value != nullptr && !join_value->is_null() &&
+            join_value->type()->IsString() &&
             absl::EqualsIgnoreCase(join_value->string_value(),
                                    kHintJoinTypeHash)) {
           return true;

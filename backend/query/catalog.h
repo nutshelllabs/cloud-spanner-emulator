@@ -190,7 +190,7 @@ class Catalog : public googlesql::EnumerableCatalog {
 
   // Property graphs available in the default schema.
   CaseInsensitiveStringMap<std::unique_ptr<const QueryablePropertyGraph>>
-      property_graphs_;
+      property_graphs_ ABSL_GUARDED_BY(mu_);
 
   // The column types of `type_tables_`, collected when first needed.
   const CaseInsensitiveStringMap<const googlesql::Type*>& GetColumnTypes() const

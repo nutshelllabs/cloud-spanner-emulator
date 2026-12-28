@@ -403,6 +403,22 @@ TEST_F(CatalogTest, APropertyGraphIsBuiltOnceAndFoundInAnyCase) {
   EXPECT_EQ(same_graph, graph);
 }
 
+TEST_F(CatalogTest, ParallelLookupsReturnTheSamePropertyGraph) {
+  for (int round = 0; round < 50; ++round) {
+    MakeCatalog(PeopleGraphStatements());
+    std::vector<const googlesql::PropertyGraph*> found(16, nullptr);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < found.size(); ++i) {
+      threads.emplace_back([this, &found, i] {
+        GOOGLESQL_EXPECT_OK(catalog().FindPropertyGraph({"People"}, found[i]));
+      });
+    }
+    for (std::thread& thread : threads) thread.join();
+    ASSERT_NE(found[0], nullptr);
+    ASSERT_THAT(found, testing::Each(found[0]));
+  }
+}
+
 TEST_F(CatalogTest, FindBuiltInTableValuedFunction) {
   const googlesql::TableValuedFunction* tvf;
   GOOGLESQL_EXPECT_OK(catalog().FindTableValuedFunction({"ML.PREDICT"}, &tvf, {}));

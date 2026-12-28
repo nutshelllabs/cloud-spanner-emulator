@@ -130,6 +130,23 @@ TEST_F(LockManagerTest, TransactionsThatDidNotAcquireLockCanReleaseIt) {
   GOOGLESQL_EXPECT_OK(lh2->Wait());
 }
 
+TEST_F(LockManagerTest, NoTransactionCommitsDuringASchemaChange) {
+  std::unique_ptr<LockHandle> schema_change =
+      manager()->CreateHandle(TransactionID(1),
+                              /*try_abort_fn=*/nullptr, TransactionPriority(1));
+  schema_change->EnqueueLock(
+      LockRequest(LockMode::kExclusive, /*table_id=*/"", KeyRange::All(), {}));
+  GOOGLESQL_ASSERT_OK(schema_change->Wait());
+
+  // A transaction that read no table holds no lock.
+  std::unique_ptr<LockHandle> lh =
+      manager()->CreateHandle(TransactionID(2),
+                              /*try_abort_fn=*/nullptr, TransactionPriority(1));
+  EXPECT_THAT(lh->ReserveCommitTimestamp(),
+              googlesql_base::testing::StatusIs(absl::StatusCode::kAborted));
+  GOOGLESQL_EXPECT_OK(schema_change->ReserveCommitTimestamp());
+}
+
 TEST_F(LockManagerTest, EnsuresSerializationWithParallelTransactions) {
   // Simulate a thread-safe mvcc store with a single key. Even though multiple
   // threads access this store, they are synchronized by the lock manager.

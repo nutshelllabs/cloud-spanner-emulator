@@ -1708,6 +1708,24 @@ TEST_P(QueryEngineTest, ExecuteSqlAcceptsHashJoinBuildSideOnJoin) {
   }
 }
 
+TEST_P(QueryEngineTest, ExecuteSqlAcceptsHashJoinBuildSideOnStatement) {
+  if (GetParam() == POSTGRESQL) {
+    GTEST_SKIP();
+  }
+  GOOGLESQL_EXPECT_OK(query_engine().ExecuteSql(
+      Query{"@{join_method=hash_join, hash_join_build_side=build_right} "
+            "SELECT string_col FROM test_table"},
+      QueryContext{schema(), reader()}));
+  for (const char* method : {"merge_join", "CAST(NULL AS STRING)"}) {
+    EXPECT_THAT(query_engine().ExecuteSql(
+                    Query{absl::StrCat("@{join_method=", method,
+                                       ", hash_join_build_side=build_right} "
+                                       "SELECT string_col FROM test_table")},
+                    QueryContext{schema(), reader()}),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
 TEST_P(QueryEngineTest, ExecuteSqlRejectsInvalidHashJoinBuildSide) {
   if (GetParam() == POSTGRESQL) {
     GTEST_SKIP();

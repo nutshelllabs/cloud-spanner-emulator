@@ -116,6 +116,12 @@ int64_t GetOrdinalPosition(const Table* table, const Column* column) {
     if (col->Name() == column->Name()) {
       break;
     }
+    // INFORMATION_SCHEMA does not count the hidden columns of expression
+    // indexes either. The PostgreSQL catalogs do.
+    if (col->is_expression_index_injected_column() &&
+        !table->postgresql_oid().has_value()) {
+      continue;
+    }
     ordinal_pos++;
   }
   return ordinal_pos;

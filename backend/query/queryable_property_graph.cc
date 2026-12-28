@@ -139,8 +139,11 @@ QueryableGraphPropertyDefinition::QueryableGraphPropertyDefinition(
 
 absl::StatusOr<const googlesql::ResolvedExpr*>
 QueryableGraphPropertyDefinition::GetValueExpression() const {
-  if (analyzer_output_ != nullptr) {
-    return analyzer_output_->resolved_expr();
+  {
+    absl::MutexLock lock(mu_);
+    if (analyzer_output_ != nullptr) {
+      return analyzer_output_->resolved_expr();
+    }
   }
   googlesql::AnalyzerOptions analyzer_options =
       MakeGoogleSqlAnalyzerOptions(kDefaultTimeZone);
@@ -157,11 +160,13 @@ QueryableGraphPropertyDefinition::GetValueExpression() const {
   local_options.set_parse_location_record_type(
       googlesql::ParseLocationRecordType::PARSE_LOCATION_RECORD_NONE);
   // Analyze the expression and store the resulting ResolvedExpr in the
-  // catalog.
+  // catalog, unless another thread was faster.
+  std::unique_ptr<const googlesql::AnalyzerOutput> output;
   GOOGLESQL_RETURN_IF_ERROR(googlesql::AnalyzeExpressionForAssignmentToType(
       wrapped_property_definition_->value_expression_string, local_options,
-      catalog_, type_factory_, property_declaration_->Type(),
-      &analyzer_output_));
+      catalog_, type_factory_, property_declaration_->Type(), &output));
+  absl::MutexLock lock(mu_);
+  if (analyzer_output_ == nullptr) analyzer_output_ = std::move(output);
   return analyzer_output_->resolved_expr();
 }
 

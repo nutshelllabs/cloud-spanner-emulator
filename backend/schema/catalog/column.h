@@ -159,6 +159,7 @@ class Column : public SchemaNode {
             &source_name)) {
       return source_name;
     }
+    return std::nullopt;
   }
 
   // Returns the expression if the column is an evaluated column.

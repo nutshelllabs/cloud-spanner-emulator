@@ -7216,7 +7216,8 @@ absl::Status SchemaUpdaterImpl::DropIndex(const ddl::DropIndex& drop_index) {
     for (const KeyColumn* key_column : index->key_columns()) {
       const Column* source_column = key_column->column()->source_column();
       if (source_column != nullptr &&
-          source_column->is_expression_index_injected_column()) {
+          source_column->GetExpressionIndexSourceName() ==
+              SDLObjectName::GetInSchemaName(index->Name())) {
         injected_columns.push_back(source_column);
       }
     }

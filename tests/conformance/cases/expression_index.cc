@@ -104,6 +104,19 @@ class ExpressionIndexTest : public DatabaseTest {
   }
 };
 
+TEST_F(ExpressionIndexTest, DroppingAnIndexKeepsTheUsersColumns) {
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE TABLE Odd (Id INT64 NOT NULL, _ExpressionIndex_fake_0 INT64, "
+       "S STRING(MAX)) PRIMARY KEY (Id)"}));
+  GOOGLESQL_ASSERT_OK(
+      Insert("Odd", {"Id", "_ExpressionIndex_fake_0", "S"}, {1, 42, "x"}));
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE INDEX OddIndex ON Odd(_ExpressionIndex_fake_0, LOWER(S))"}));
+  GOOGLESQL_ASSERT_OK(UpdateSchema({"DROP INDEX OddIndex"}));
+  EXPECT_THAT(Query("SELECT _ExpressionIndex_fake_0 FROM Odd"),
+              IsOkAndHoldsRows({{42}}));
+}
+
 TEST_F(ExpressionIndexTest, OrdersEntriesByExpressionValue) {
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 1, "app", "Alpha", R"({"7":{"10":"t3"}})", 1));
   GOOGLESQL_ASSERT_OK(InsertProduct(1, 2, "app", "beta", R"({"7":{"10":"t1"}})", 2));

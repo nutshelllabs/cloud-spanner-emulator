@@ -91,8 +91,7 @@ class QueryableGraphPropertyDefinition
     return wrapped_property_definition_->value_expression_string;
   }
 
-  // Analyzes the expression on first use. Belongs to the catalog of one query
-  // and is not thread-safe.
+  // Analyzes the expression on first use.
   absl::StatusOr<const googlesql::ResolvedExpr*> GetValueExpression()
       const override;
 
@@ -103,7 +102,9 @@ class QueryableGraphPropertyDefinition
   const googlesql::GraphPropertyDeclaration* property_declaration_;
   const google::spanner::emulator::backend::PropertyGraph::GraphElementTable::
       PropertyDefinition* const wrapped_property_definition_;
-  mutable std::unique_ptr<const googlesql::AnalyzerOutput> analyzer_output_;
+  mutable absl::Mutex mu_;
+  mutable std::unique_ptr<const googlesql::AnalyzerOutput> analyzer_output_
+      ABSL_GUARDED_BY(mu_);
 };
 
 class QueryableGraphElementLabel : public googlesql::GraphElementLabel {

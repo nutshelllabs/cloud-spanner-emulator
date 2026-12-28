@@ -178,6 +178,14 @@ absl::StatusOr<absl::Time> LockManager::ReserveCommitTimestamp(
     LockHandle* handle) {
   absl::MutexLock lock(mu_);
 
+  // A schema change holds the lock for the whole database, also before it
+  // reserves its own timestamp.
+  if (database_lock_holder_ != nullptr &&
+      database_lock_holder_->tid() != handle->tid()) {
+    return error::AbortConcurrentTransaction(handle->tid(),
+                                             database_lock_holder_->tid());
+  }
+
   if (pending_commit_handle_ != nullptr &&
       pending_commit_handle_->tid() != handle->tid()) {
     return error::AbortConcurrentTransaction(handle->tid(),

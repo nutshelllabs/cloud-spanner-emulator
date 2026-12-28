@@ -176,6 +176,29 @@ class ChangeStreamTest : public DatabaseTest {
   }
 };
 
+TEST_F(ChangeStreamTest, ColumnPositionsSkipTheKeysOfExpressionIndexes) {
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE TABLE Notes (Id INT64 NOT NULL, S STRING(MAX)) "
+                    "PRIMARY KEY (Id)",
+                    "CREATE INDEX NotesByLowerS ON Notes(LOWER(S))",
+                    "ALTER TABLE Notes ADD COLUMN Z INT64",
+                    "CREATE CHANGE STREAM StreamNotes FOR Notes(Z)"}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto commit, CommitDml({"INSERT INTO Notes (Id, Z) VALUES (1, 2)"}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto records,
+      GetDataRecordsFromStartToNow(
+          commit.commit_timestamp.get<absl::Time>().value(), "StreamNotes"));
+  ASSERT_EQ(records.size(), 1);
+  ASSERT_EQ(records[0].column_types.values_size(), 2);
+  EXPECT_EQ(records[0]
+                .column_types.values(1)
+                .list_value()
+                .values(3)
+                .string_value(),
+            "3");
+}
+
 TEST_F(ChangeStreamTest, SingleInsertVerifyDataChangeRecordContentNewValues) {
   auto mutation_builder_insert =
       InsertMutationBuilder("Users", {"UserId", "Name"});
