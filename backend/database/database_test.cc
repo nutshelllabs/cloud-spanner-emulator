@@ -308,6 +308,48 @@ TEST_F(DatabaseTest, SchemaChangeLocksSuccesfullyReleased) {
   GOOGLESQL_EXPECT_OK(txn->Commit());
 }
 
+// The keys are evaluated before the transaction holds any lock, so a schema
+// change can come in between.
+TEST_F(DatabaseTest, SchemaChangeWhileKeysAreEvaluated) {
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto db,
+      Database::Create(
+          &clock_, kDatabaseId,
+          SchemaChangeOperation{
+              .statements = {"CREATE TABLE T (k STRING(36) DEFAULT "
+                             "(GENERATE_UUID()), v INT64) PRIMARY KEY (k)"}}));
+  Mutation m;
+  m.AddWriteOp(MutationOpType::kInsert, "T", {"v"},
+               std::vector<ValueList>(1000, {Int64(1)}));
+
+  std::atomic<bool> done = false;
+  std::thread schema_changes([&] {
+    for (int i = 0; !done; ++i) {
+      absl::Time commit_timestamp;
+      int successful_statements;
+      absl::Status backfill_status;
+      const std::vector<std::string> statements = {
+          i % 2 == 0 ? "ALTER TABLE T ADD COLUMN c INT64"
+                     : "ALTER TABLE T DROP COLUMN c"};
+      absl::Status status = db->UpdateSchema(
+          SchemaChangeOperation{.statements = statements},
+          &successful_statements, &commit_timestamp, &backfill_status);
+      // A transaction that already holds a lock refuses the schema change.
+      if (!status.ok()) --i;
+    }
+  });
+  for (int i = 0; i < 20; ++i) {
+    GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+        auto txn, db->CreateReadWriteTransaction(ReadWriteOptions(),
+                                                 RetryState()));
+    absl::Status status = txn->Write(m);
+    if (status.ok()) status = txn->Commit();
+    EXPECT_TRUE(status.ok() || absl::IsAborted(status)) << status;
+  }
+  done = true;
+  schema_changes.join();
+}
+
 TEST_F(DatabaseTest, ParallelFirstWritesToDifferentTables) {
   constexpr int kRounds = 20;
   constexpr int kTables = 100;

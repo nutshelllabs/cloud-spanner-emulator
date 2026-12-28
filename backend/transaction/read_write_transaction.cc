@@ -388,7 +388,7 @@ absl::Status ReadWriteTransaction::GuardedCall(
         ResetAborted();
         return error::AbortDueToConcurrentSchemaChange(id_);
       }
-      action_registry_ = maybe_action_registry.value();
+      action_registry_ = *std::move(maybe_action_registry);
       state_ = State::kActive;
       break;
     }

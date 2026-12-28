@@ -118,13 +118,14 @@ class ActionManager {
                            const FunctionCatalog* function_catalog,
                            googlesql::TypeFactory* type_factory);
 
-  // Returns the action registry for given schema.
-  absl::StatusOr<ActionRegistry*> GetActionsForSchema(
+  // Returns the action registry for given schema. A schema change replaces the
+  // registry, so a transaction keeps a reference to the one it uses.
+  absl::StatusOr<std::shared_ptr<const ActionRegistry>> GetActionsForSchema(
       const Schema* schema) const;
 
  private:
   const Schema* latest_schema_ ABSL_GUARDED_BY(mutex_);
-  std::unique_ptr<ActionRegistry> registry_ ABSL_GUARDED_BY(mutex_);
+  std::shared_ptr<const ActionRegistry> registry_ ABSL_GUARDED_BY(mutex_);
 
   mutable absl::Mutex mutex_;
 };

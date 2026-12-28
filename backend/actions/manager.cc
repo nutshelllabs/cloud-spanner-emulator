@@ -258,18 +258,18 @@ void ActionManager::AddActionsForSchema(const Schema* schema,
   absl::MutexLock l(mutex_);
   latest_schema_ = schema;
   registry_ =
-      std::make_unique<ActionRegistry>(schema, function_catalog, type_factory);
+      std::make_shared<ActionRegistry>(schema, function_catalog, type_factory);
 }
 
-absl::StatusOr<ActionRegistry*> ActionManager::GetActionsForSchema(
-    const Schema* schema) const {
+absl::StatusOr<std::shared_ptr<const ActionRegistry>>
+ActionManager::GetActionsForSchema(const Schema* schema) const {
   absl::MutexLock l(mutex_);
   if (latest_schema_ != schema) {
     return error::Internal(
         absl::StrCat("Schema generation ", schema->generation(),
                      " was not registered with the Action Manager"));
   }
-  return registry_.get();
+  return registry_;
 }
 
 }  // namespace backend

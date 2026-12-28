@@ -214,7 +214,7 @@ class ReadWriteTransaction : public RowReader, public RowWriter {
 
   // Action Manager for the transaction.
   ActionManager* action_manager_;
-  ActionRegistry* action_registry_;
+  std::shared_ptr<const ActionRegistry> action_registry_;
   std::unique_ptr<ActionContext> action_context_;
 
   // Queue message lease tracker of the database, or nullptr if the database
