@@ -16,6 +16,7 @@
 
 #include "backend/query/change_stream/queryable_change_stream_tvf.h"
 
+#include <cstdint>
 #include <memory>
 
 #include "googlesql/public/analyzer.h"
@@ -77,6 +78,17 @@ class QueryableChangeStreamTvfTest : public testing::Test {
   const FunctionCatalog fn_catalog_;
   std::unique_ptr<Catalog> catalog_;
 };
+
+// A type factory frees nothing while its database lives, and each statement
+// makes a catalog.
+TEST_F(QueryableChangeStreamTvfTest, CatalogsDoNotAddTypes) {
+  const int64_t size = type_factory_.GetEstimatedOwnedMemoryBytesSize();
+  for (int i = 0; i < 10; ++i) {
+    Catalog catalog(schema_.get(), &fn_catalog_, &type_factory_,
+                    analyzer_options_);
+  }
+  EXPECT_EQ(type_factory_.GetEstimatedOwnedMemoryBytesSize(), size);
+}
 
 TEST_F(QueryableChangeStreamTvfTest, CreateChangeStreamTvfOk) {
   const auto* schema_change_stream =

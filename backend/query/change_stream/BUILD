@@ -35,6 +35,8 @@ cc_library(
         "//common:constants",
         "//third_party/spanner_pg/catalog:spangres_type",
         "//third_party/spanner_pg/catalog:type",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googleapis//google/spanner/v1:spanner_cc_grpc",
         "@com_google_googlesql//googlesql/base:status",

@@ -26,6 +26,9 @@
 #include "googlesql/public/analyzer_options.h"
 #include "googlesql/public/function_signature.h"
 #include "googlesql/public/types/array_type.h"
+#include "googlesql/public/types/type_factory.h"
+#include "absl/base/no_destructor.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/substitute.h"
 #include "common/constants.h"
@@ -38,6 +41,27 @@ namespace google {
 namespace spanner {
 namespace emulator {
 namespace backend {
+namespace {
+
+// Every catalog needs the type of the change records, and a type factory frees
+// nothing before it goes away. The type is always the same, so there is one for
+// the whole process.
+absl::StatusOr<const googlesql::Type*> ChangeRecordType(
+    const googlesql::AnalyzerOptions& options, googlesql::Catalog* catalog) {
+  static absl::NoDestructor<googlesql::TypeFactory> type_factory;
+  static absl::NoDestructor<absl::StatusOr<const googlesql::Type*>> record_type(
+      [&]() -> absl::StatusOr<const googlesql::Type*> {
+        const googlesql::Type* type = nullptr;
+        GOOGLESQL_RETURN_IF_ERROR(googlesql::AnalyzeType(
+            absl::Substitute(kChangeStreamTvfOutputFormat, "JSON"), options,
+            catalog, type_factory.get(), &type));
+        return type;
+      }());
+  return *record_type;
+}
+
+}  // namespace
+
 absl::StatusOr<std::unique_ptr<QueryableChangeStreamTvf>>
 QueryableChangeStreamTvf::Create(const std::string& tvf_name,
                                  const googlesql::AnalyzerOptions options,
@@ -61,9 +85,8 @@ QueryableChangeStreamTvf::Create(const std::string& tvf_name,
           google::spanner::v1::ChangeStreamRecord::descriptor();
       GOOGLESQL_RETURN_IF_ERROR(type_factory->MakeProtoType(descriptor, &output_type));
     } else {
-      GOOGLESQL_RETURN_IF_ERROR(googlesql::AnalyzeType(
-          absl::Substitute(kChangeStreamTvfOutputFormat, "JSON"), options,
-          catalog, type_factory, &output_type));
+      GOOGLESQL_ASSIGN_OR_RETURN(output_type,
+                                 ChangeRecordType(options, catalog));
     }
   }
   const googlesql::ArrayType* read_options_array;
