@@ -444,9 +444,33 @@ absl::Status ReadWriteTransaction::ProcessWriteOps(
 
 absl::Status ReadWriteTransaction::ProcessChangeStreamWriteOps() {
   mu_.AssertHeld();
+  // No other transaction can commit while the timestamp is reserved.
+  if (schema_->change_streams().empty()) {
+    return absl::OkStatus();
+  }
+  // Change records hold values as text, where a pending commit timestamp can
+  // not be replaced later.
+  std::vector<WriteOp> user_ops = transaction_store_->GetBufferedOps();
+  for (WriteOp& op : user_ops) {
+    std::visit(overloaded{
+                   [&](DeleteOp& op) {
+                     op.key = MaybeSetCommitTimestamp(
+                         op.table->primary_key(), op.key, commit_timestamp_);
+                   },
+                   [&](auto& op) {
+                     op.key = MaybeSetCommitTimestamp(
+                         op.table->primary_key(), op.key, commit_timestamp_);
+                     for (int i = 0; i < op.columns.size(); ++i) {
+                       op.values[i] = MaybeSetCommitTimestamp(
+                           op.columns[i], op.values[i], commit_timestamp_);
+                     }
+                   },
+               },
+               op);
+  }
   GOOGLESQL_ASSIGN_OR_RETURN(
       auto write_ops,
-      BuildChangeStreamWriteOps(schema_, transaction_store_->GetBufferedOps(),
+      BuildChangeStreamWriteOps(schema_, std::move(user_ops),
                                 action_context_->store(), id_,
                                 options_.exclude_txn_from_change_streams));
   for (const WriteOp& writeop : write_ops) {
@@ -674,7 +698,6 @@ absl::Status ReadWriteTransaction::Commit() {
     if (retry_state_.abort_retry_count == 0 && ShouldAbortOnFirstCommit()) {
       return error::AbortReadWriteTransactionOnFirstCommit(id_);
     }
-    GOOGLESQL_RETURN_IF_ERROR(ProcessChangeStreamWriteOps());
 
     // When committing, comparison may be required in the process. Comparison of
     // PG.NUMERIC calls PG to get comparison result (see function
@@ -688,12 +711,17 @@ absl::Status ReadWriteTransaction::Commit() {
     // Pick a commit timestamp.
     GOOGLESQL_ASSIGN_OR_RETURN(commit_timestamp_, lock_handle_->ReserveCommitTimestamp());
 
-    // Write the mutations to the base storage.
-    absl::Status flush_status = FlushWriteOpsToStorage(
-        transaction_store_->GetBufferedOps(), base_storage_, commit_timestamp_);
+    // Write the mutations and their change records to the base storage. Later
+    // reads wait for the reserved timestamp, so release it on errors too.
+    absl::Status write_status = ProcessChangeStreamWriteOps();
+    if (write_status.ok()) {
+      write_status =
+          FlushWriteOpsToStorage(transaction_store_->GetBufferedOps(),
+                                 base_storage_, commit_timestamp_);
+    }
     GOOGLESQL_RETURN_IF_ERROR(lock_handle_->MarkCommitted());
-    if (!flush_status.ok()) {
-      return flush_status;
+    if (!write_status.ok()) {
+      return write_status;
     }
 
     // Messages removed from a queue by this transaction are no longer leased.

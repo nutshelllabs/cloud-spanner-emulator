@@ -465,8 +465,11 @@ absl::Status ChangeStreamsHandler::ExecutePartitionQuery(
           return absl::OkStatus();
         });
     GOOGLESQL_RETURN_IF_ERROR(status);
-    // Increment by 1 microsecond gap to avoid repetitive records.
-    current_start = scan_end + absl::Microseconds(1);
+    if (scan_end == tvf_end) {
+      break;
+    }
+    // Only the scan that ends at `tvf_end` includes its end.
+    current_start = scan_end;
     current_end = std::min(
         {current_start +
              absl::GetFlag(FLAGS_change_streams_partition_query_chop_interval),

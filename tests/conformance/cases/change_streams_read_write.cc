@@ -199,6 +199,31 @@ TEST_F(ChangeStreamTest, ColumnPositionsSkipTheKeysOfExpressionIndexes) {
             "3");
 }
 
+TEST_F(ChangeStreamTest, RecordsContainTheCommitTimestamp) {
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE TABLE Stamped (Id INT64 NOT NULL, "
+       "CreatedAt TIMESTAMP NOT NULL "
+       "OPTIONS (allow_commit_timestamp = true), "
+       "UpdatedAt TIMESTAMP OPTIONS (allow_commit_timestamp = true)) "
+       "PRIMARY KEY (Id, CreatedAt)",
+       "CREATE CHANGE STREAM StreamStamped FOR Stamped"}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto commit, CommitDml({"INSERT INTO Stamped (Id, CreatedAt, UpdatedAt) "
+                              "VALUES (1, PENDING_COMMIT_TIMESTAMP(), "
+                              "PENDING_COMMIT_TIMESTAMP())"}));
+  const absl::Time time = commit.commit_timestamp.get<absl::Time>().value();
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto records, GetDataRecordsFromStartToNow(time, "StreamStamped"));
+  ASSERT_EQ(records.size(), 1);
+  const std::string text = absl::FormatTime("%Y-%m-%d%ET%H:%M:%E*SZ", time,
+                                            absl::UTCTimeZone());
+  const auto& mod = records[0].mods.values(0).list_value();
+  EXPECT_EQ(mod.values(0).string_value(),
+            absl::Substitute(R"({"CreatedAt":"$0","Id":"1"})", text));
+  EXPECT_EQ(mod.values(1).string_value(),
+            absl::Substitute(R"({"UpdatedAt":"$0"})", text));
+}
+
 TEST_F(ChangeStreamTest, SingleInsertVerifyDataChangeRecordContentNewValues) {
   auto mutation_builder_insert =
       InsertMutationBuilder("Users", {"UserId", "Name"});

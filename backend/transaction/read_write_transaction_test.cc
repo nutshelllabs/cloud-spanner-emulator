@@ -50,6 +50,7 @@
 #include "tests/common/schema_constructor.h"
 #include "tests/common/scoped_feature_flags_setter.h"
 #include "absl/status/status.h"
+#include "absl/synchronization/notification.h"
 
 namespace google {
 namespace spanner {
@@ -189,6 +190,68 @@ TEST_F(ReadWriteTransactionTest, CanReadAfterFlush) {
   EXPECT_THAT(ReadAll(txn3.get(), {"int64_col", "string_col"}),
               IsOkAndHoldsRows({{Int64(1), String("new-value1")},
                                 {Int64(3), String("value3")}}));
+}
+
+// A storage whose reads can be made to fail.
+class FailingStorage : public InMemoryStorage {
+ public:
+  absl::Status Read(absl::Time timestamp, const TableID& table_id,
+                    const KeyRange& key_range,
+                    const std::vector<ColumnID>& column_ids,
+                    std::unique_ptr<StorageIterator>* itr) const override {
+    if (fail) {
+      return absl::InternalError("read failed");
+    }
+    return InMemoryStorage::Read(timestamp, table_id, key_range, column_ids,
+                                 itr);
+  }
+
+  bool fail = false;
+};
+
+class ChangeStreamTransactionTest : public ReadWriteTransactionTest {
+ public:
+  absl::StatusOr<std::unique_ptr<const backend::Schema>> GetSchema() override {
+    return test::CreateSchemaFromDDL(
+        {"CREATE TABLE test_table (int64_col INT64) PRIMARY KEY (int64_col)",
+         "CREATE TABLE other_table (int64_col INT64) PRIMARY KEY (int64_col)",
+         "CREATE CHANGE STREAM test_stream FOR test_table"},
+        type_factory_.get());
+  }
+};
+
+TEST_F(ChangeStreamTransactionTest, AFailedChangeRecordReleasesTheTimestamp) {
+  auto storage = std::make_unique<FailingStorage>();
+  FailingStorage* failing_storage = storage.get();
+  storage_ = std::move(storage);
+
+  Mutation tracked;
+  tracked.AddWriteOp(MutationOpType::kInsert, "test_table", {"int64_col"},
+                     {{Int64(1)}});
+  auto txn1 = CreateReadWriteTransaction();
+  GOOGLESQL_ASSERT_OK(txn1->Write(tracked));
+  failing_storage->fail = true;
+  EXPECT_THAT(txn1->Commit(), StatusIs(absl::StatusCode::kInternal));
+  failing_storage->fail = false;
+
+  // Reads wait for a reserved timestamp.
+  std::unique_ptr<LockHandle> lock_handle = lock_manager_->CreateHandle(
+      ++id_counter_, /*abort_fn=*/nullptr, TransactionPriority(1));
+  absl::Notification read;
+  std::thread reader([&] {
+    lock_handle->WaitForSafeRead(clock_.Now());
+    read.Notify();
+  });
+  EXPECT_TRUE(read.WaitForNotificationWithTimeout(absl::Seconds(5)));
+
+  // This commit also ends the wait if the timestamp was still reserved.
+  Mutation untracked;
+  untracked.AddWriteOp(MutationOpType::kInsert, "other_table", {"int64_col"},
+                       {{Int64(1)}});
+  auto txn2 = CreateReadWriteTransaction();
+  GOOGLESQL_ASSERT_OK(txn2->Write(untracked));
+  GOOGLESQL_EXPECT_OK(txn2->Commit());
+  reader.join();
 }
 
 TEST_F(ReadWriteTransactionTest, ReadEmptyDatabase) {
