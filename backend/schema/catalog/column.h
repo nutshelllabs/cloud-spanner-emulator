@@ -27,6 +27,7 @@
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/substitute.h"
 #include "absl/types/span.h"
@@ -147,14 +148,17 @@ class Column : public SchemaNode {
   bool has_on_update() const { return has_on_update_; }
 
   // Returns whether the column is an injected column for an expression index.
+  // Compiling the pattern is slow, so the prefix is compared first.
   bool is_expression_index_injected_column() const {
-    return RE2::FullMatch(
-        name_, absl::StrCat(kExpressionIndexInjectedPrefix, "(.+)_\\d+"));
+    return absl::StartsWith(name_, kExpressionIndexInjectedPrefix) &&
+           RE2::FullMatch(
+               name_, absl::StrCat(kExpressionIndexInjectedPrefix, "(.+)_\\d+"));
   }
 
   std::optional<std::string> GetExpressionIndexSourceName() const {
     std::string source_name;
-    if (RE2::FullMatch(
+    if (absl::StartsWith(name_, kExpressionIndexInjectedPrefix) &&
+        RE2::FullMatch(
             name_, absl::StrCat(kExpressionIndexInjectedPrefix, "(.+)_\\d+"),
             &source_name)) {
       return source_name;
