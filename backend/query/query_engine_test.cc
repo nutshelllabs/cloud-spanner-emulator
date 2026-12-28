@@ -3654,7 +3654,7 @@ TEST_P(QueryEngineTest, TestGraphQuantifiedTraversalSingleBound) {
       query_engine().ExecuteSql(query, QueryContext{property_graph_schema(),
                                                     property_graph_reader()}));
   ASSERT_NE(result.rows, nullptr);
-  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,1,4,2,1,)");
+  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,4,2,1,1,)");
 }
 
 TEST_P(QueryEngineTest, TestGraphQuantifiedTraversalSameBounds) {
@@ -3672,7 +3672,7 @@ TEST_P(QueryEngineTest, TestGraphQuantifiedTraversalSameBounds) {
       query_engine().ExecuteSql(query, QueryContext{property_graph_schema(),
                                                     property_graph_reader()}));
   ASSERT_NE(result.rows, nullptr);
-  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,1,4,2,)");
+  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,4,2,1,)");
 }
 
 TEST_P(QueryEngineTest, TestGraphQuantifiedTraversalLowerAndUpperBounds) {
@@ -3691,7 +3691,7 @@ TEST_P(QueryEngineTest, TestGraphQuantifiedTraversalLowerAndUpperBounds) {
                                                     property_graph_reader()}));
   ASSERT_NE(result.rows, nullptr);
   EXPECT_EQ(ToString(result),
-            R"(id(INT64) : 4,4,4,2,2,1,1,1,4,4,4,4,2,2,1,1,)");
+            R"(id(INT64) : 4,4,4,4,4,4,4,2,2,2,2,1,1,1,1,1,)");
 }
 
 TEST_P(QueryEngineTest, TestGraphQuantifiedAnyTraversalSingleBound) {
@@ -3709,7 +3709,7 @@ TEST_P(QueryEngineTest, TestGraphQuantifiedAnyTraversalSingleBound) {
       query_engine().ExecuteSql(query, QueryContext{property_graph_schema(),
                                                     property_graph_reader()}));
   ASSERT_NE(result.rows, nullptr);
-  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,1,4,2,1,)");
+  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,4,2,1,1,)");
 }
 
 TEST_P(QueryEngineTest, TestGraphQuantifiedAnyTraversalSameBounds) {
@@ -3727,7 +3727,7 @@ TEST_P(QueryEngineTest, TestGraphQuantifiedAnyTraversalSameBounds) {
       query_engine().ExecuteSql(query, QueryContext{property_graph_schema(),
                                                     property_graph_reader()}));
   ASSERT_NE(result.rows, nullptr);
-  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,1,4,2,)");
+  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,4,2,1,)");
 }
 
 TEST_P(QueryEngineTest, TestGraphQuantifiedAnyTraversalLowerAndUpperBounds) {
@@ -3745,7 +3745,7 @@ TEST_P(QueryEngineTest, TestGraphQuantifiedAnyTraversalLowerAndUpperBounds) {
       query_engine().ExecuteSql(query, QueryContext{property_graph_schema(),
                                                     property_graph_reader()}));
   ASSERT_NE(result.rows, nullptr);
-  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,2,2,1,4,4,2,1,1,)");
+  EXPECT_EQ(ToString(result), R"(id(INT64) : 4,4,4,2,2,2,1,1,1,)");
 }
 
 TEST_P(QueryEngineTest, TestJsonbArrayElements) {
