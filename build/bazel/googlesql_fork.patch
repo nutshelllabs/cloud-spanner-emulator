@@ -414,7 +414,7 @@ index ee30b525..2ee0444b 100644
        std::vector<std::vector<Value>>* original_rows) const;
  
 diff --git a/googlesql/reference_impl/relational_op.cc b/googlesql/reference_impl/relational_op.cc
-index 83d466fe..006b79f9 100644
+index 83d466fe..6da98276 100644
 --- a/googlesql/reference_impl/relational_op.cc
 +++ b/googlesql/reference_impl/relational_op.cc
 @@ -539,6 +539,15 @@ absl::StatusOr<std::unique_ptr<TupleIterator>>
@@ -446,7 +446,40 @@ index 83d466fe..006b79f9 100644
  
    absl::flat_hash_map<int, std::unique_ptr<ColumnFilter>> filter_map;
    for (const auto& entry : filter_list_map) {
-@@ -6300,6 +6315,117 @@ class GraphPathTupleIterator : public TupleIterator {
+@@ -5514,6 +5529,10 @@ static absl::Status AppendElementToPathComponents(
+   if (components.empty() || components.back().IsEdge() || element.IsEdge()) {
+     // If there are back to back nodes we don't need the second node.
+     components.push_back(element);
++  } else if (element.property_names().size() >
++             components.back().property_names().size()) {
++    // Both are the same node. Keep the one that was read with more properties.
++    components.back() = element;
+   }
+   return absl::OkStatus();
+ };
+@@ -5811,15 +5830,16 @@ struct PathFactorsWithCost {
+   }
+ };
+ 
++// The memory a path adds. Paths share the values of their nodes and edges, so
++// only the references to them count.
+ int64_t GetPathFactorsWithCostSize(const PathFactorsWithCost& path) {
+   int64_t size = sizeof(PathFactorsWithCost);
+   for (const auto& val : path.path_factors) {
+-    size += val.physical_byte_size();
+-  }
+-  if (path.total_cost.has_value()) {
+-    size += path.total_cost->physical_byte_size();
++    size += sizeof(Value);
++    if (val.type()->IsArray()) {
++      size += sizeof(std::vector<Value>) + val.num_elements() * sizeof(Value);
++    }
+   }
+-  size += path.path_length.physical_byte_size();
+   return size;
+ }
+ 
+@@ -6300,6 +6320,117 @@ class GraphPathTupleIterator : public TupleIterator {
                                 .path_length = Value::Int64(len)};
    }
  
@@ -564,7 +597,7 @@ index 83d466fe..006b79f9 100644
    absl::Status MaterializeAllPaths() {
      // Materialize each scan, then join the path elements together.
      // This is because each edge is a generator that encapsulates M*N actual
-@@ -6336,13 +6462,25 @@ class GraphPathTupleIterator : public TupleIterator {
+@@ -6336,13 +6467,25 @@ class GraphPathTupleIterator : public TupleIterator {
            ExtractSubpathsFromPathFactor(path_factor_iterators_[i].get(),
                                          cost_slot_indices_[i]));
  
@@ -594,24 +627,31 @@ index 83d466fe..006b79f9 100644
        }
  
        paths = std::move(new_paths);
-@@ -6807,11 +6945,13 @@ class QuantifiedGraphPathTupleIterator : public TupleIterator {
-     // according to path prefix constraints.
-     GOOGLESQL_ASSIGN_OR_RETURN(
-         auto path_priority_queue,
--        PathPriorityQueue::Create(prefix_context_, &memory_tracker_));
-+        PathPriorityQueue::Create(prefix_context_));
+@@ -7065,19 +7208,13 @@ class QuantifiedGraphPathTupleIterator : public TupleIterator {
+   std::optional<std::vector<PathFactorsWithCost>> materialized_paths_;
+ };
  
-     // Queue that holds paths from start until current iteration.
-+    // Queued paths share their element values. Counting each path at full size
-+    // reports far more than the queue holds, and costs more than the traversal.
-     MemoryTrackedQueue<std::queue<PathState>> queue(
--        &memory_tracker_,
-+        /*memory_tracker=*/nullptr,
-         [](const PathState& state) { return GetPathStateSize(state); });
-     for (const Value& node : starting_nodes_) {
-       PathState path_state;
++// Like GetPathFactorsWithCostSize(), counts only the references to the shared
++// nodes and edges.
+ int64_t GetPathStateSize(
+     const QuantifiedGraphPathTupleIterator::PathState& path_state) {
+   int64_t size = sizeof(QuantifiedGraphPathTupleIterator::PathState);
+-  size += path_state.head.physical_byte_size();
+-  size += path_state.tail.physical_byte_size();
+   for (const auto& vec : path_state.group_variables) {
+-    size += sizeof(std::vector<Value>);
+-    for (const auto& val : vec) {
+-      size += val.physical_byte_size();
+-    }
+-  }
+-  if (path_state.total_cost.has_value()) {
+-    size += path_state.total_cost->physical_byte_size();
++    size += sizeof(std::vector<Value>) + vec.size() * sizeof(Value);
+   }
+   return size;
+ }
 diff --git a/googlesql/reference_impl/value_expr.cc b/googlesql/reference_impl/value_expr.cc
-index 5c6602be..a732cf15 100644
+index 5c6602be..fdb00419 100644
 --- a/googlesql/reference_impl/value_expr.cc
 +++ b/googlesql/reference_impl/value_expr.cc
 @@ -2860,12 +2860,9 @@ absl::Status DMLValueExpr::EvalGeneratedColumnsByTopologicalOrder(
@@ -665,7 +705,7 @@ index 5c6602be..a732cf15 100644
    GOOGLESQL_ASSIGN_OR_RETURN(const RelationalOp* relational_op,
                     LookupResolvedScan(stmt()->table_scan()));
  
-+  // A filter never matches NULL, but two NULL key values are the same key.
++  // A filter never matches NULL or NaN, but two of them are the same key.
 +  absl::flat_hash_map<const Column*, std::vector<Value>> key_values;
 +  GOOGLESQL_ASSIGN_OR_RETURN(const std::optional<std::vector<int>> primary_key_indexes,
 +                   GetPrimaryKeyColumnIndexes(context));
@@ -674,7 +714,7 @@ index 5c6602be..a732cf15 100644
 +    for (const int column_idx : *primary_key_indexes) {
 +      std::vector<Value> column_values;
 +      for (const std::vector<Value>& row : rows_to_insert) {
-+        if (row[column_idx].is_null()) {
++        if (row[column_idx].SqlEquals(row[column_idx]) != values::True()) {
 +          break;
 +        }
 +        column_values.push_back(row[column_idx]);

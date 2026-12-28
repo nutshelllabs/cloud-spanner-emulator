@@ -22,6 +22,9 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "googlesql/base/testing/status_matchers.h"
+#include "absl/flags/declare.h"
+#include "absl/flags/flag.h"
+#include "absl/flags/reflection.h"
 #include "absl/status/status.h"
 #include "google/cloud/options.h"
 #include "google/cloud/spanner/client.h"
@@ -29,6 +32,8 @@
 #include "google/cloud/spanner/retry_policy.h"
 #include "tests/conformance/common/database_test_base.h"
 #include "googlesql/base/status_macros.h"
+
+ABSL_DECLARE_FLAG(int64_t, max_intermediate_byte_size);
 
 namespace google {
 namespace spanner {
@@ -91,6 +96,54 @@ TEST_F(QuantifiedPathsTest, ManyPathsOverLargeNodesFitInMemory) {
       cloud::spanner::StreamOf<std::tuple<std::int64_t>>(rows));
   ASSERT_TRUE(row.ok()) << row.status();
   EXPECT_EQ(std::get<0>(*row), 4);
+}
+
+// The paths themselves still count. All nodes link to each other here, so the
+// search reaches 8^6 paths. The query keeps one of them for each pair of nodes.
+TEST_F(QuantifiedPathsTest, ASearchWithTooManyPathsRunsOutOfMemory) {
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE TABLE Dot (Id INT64 NOT NULL) PRIMARY KEY (Id)",
+       "CREATE TABLE Line (Src INT64 NOT NULL, Dst INT64 NOT NULL) "
+       "PRIMARY KEY (Src, Dst)",
+       "CREATE PROPERTY GRAPH Mesh NODE TABLES (Dot KEY (Id)) "
+       "EDGE TABLES (Line KEY (Src, Dst) "
+       "SOURCE KEY (Src) REFERENCES Dot (Id) "
+       "DESTINATION KEY (Dst) REFERENCES Dot (Id))"}));
+  GOOGLESQL_ASSERT_OK(CommitDml(
+      {SqlStatement("INSERT INTO Dot (Id) SELECT i FROM "
+                    "UNNEST(GENERATE_ARRAY(1, 8)) i"),
+       SqlStatement("INSERT INTO Line (Src, Dst) SELECT i, j FROM "
+                    "UNNEST(GENERATE_ARRAY(1, 8)) i, "
+                    "UNNEST(GENERATE_ARRAY(1, 8)) j")}));
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_max_intermediate_byte_size, 16 << 20);
+  auto rows = client().ExecuteQuery(
+      SqlStatement("SELECT COUNT(*) FROM GRAPH_TABLE(Mesh MATCH ANY "
+                   "(a:Dot)-[:Line]->{5}(b:Dot) RETURN 1 AS found)"),
+      cloud::Options{}.set<cloud::spanner::SpannerRetryPolicyOption>(
+          cloud::spanner::LimitedErrorCountRetryPolicy(0).clone()));
+  auto row = cloud::spanner::GetSingularRow(
+      cloud::spanner::StreamOf<std::tuple<std::int64_t>>(rows));
+  EXPECT_EQ(row.status().code(), cloud::StatusCode::kResourceExhausted)
+      << row.status();
+}
+
+TEST_F(QuantifiedPathsTest, APathOfZeroHopsKeepsTheNodesProperties) {
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE TABLE Person (Id INT64 NOT NULL, Name STRING(MAX)) "
+       "PRIMARY KEY (Id)",
+       "CREATE TABLE Account (Id INT64 NOT NULL, Balance INT64) "
+       "PRIMARY KEY (Id)",
+       "CREATE TABLE Owns (Id INT64 NOT NULL, AccountId INT64 NOT NULL) "
+       "PRIMARY KEY (Id, AccountId)",
+       "CREATE PROPERTY GRAPH Bank NODE TABLES (Person, Account) "
+       "EDGE TABLES (Owns SOURCE KEY (Id) REFERENCES Person (Id) "
+       "DESTINATION KEY (AccountId) REFERENCES Account (Id) NO PROPERTIES)"}));
+  GOOGLESQL_ASSERT_OK(Insert("Account", {"Id", "Balance"}, {1, 100}));
+  EXPECT_THAT(
+      Query("GRAPH Bank MATCH p = ((x:Person)-[:Owns]->(y:Account)){0, 1}"
+            "(b:Account) RETURN b.Balance AS b, PATH_LAST(p).Balance AS p"),
+      IsOkAndHoldsRows({{100, 100}}));
 }
 
 }  // namespace
