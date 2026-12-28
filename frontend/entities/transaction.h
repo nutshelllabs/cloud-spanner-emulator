@@ -17,6 +17,7 @@
 #ifndef THIRD_PARTY_CLOUD_SPANNER_EMULATOR_FRONTEND_ENTITIES_TRANSACTIONS_H_
 #define THIRD_PARTY_CLOUD_SPANNER_EMULATOR_FRONTEND_ENTITIES_TRANSACTIONS_H_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -119,6 +120,9 @@ class Transaction {
   // transactions are closed once a new transaction is started.
   void Close() ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Like Close(), but returns false instead of waiting for a running request.
+  bool TryClose() ABSL_LOCKS_EXCLUDED(mu_);
+
   // Converts this transaction to its proto representation.
   absl::StatusOr<google::spanner::v1::Transaction> ToProto();
 
@@ -164,7 +168,8 @@ class Transaction {
     return isolation_level_;
   }
 
-  bool IsClosed() const ABSL_LOCKS_EXCLUDED(mu_);
+  // Does not wait for a running request.
+  bool IsClosed() const { return closed_; }
 
   // Returns true if the current transaction has already been committed.
   // For ReadOnlyTransaction, always returns false.
@@ -192,10 +197,7 @@ class Transaction {
   bool IsPartitionedDml() const { return type_ == kPartitionedDml; }
 
   // Return the create timestamp of the transaction.
-  absl::Time GetCreateTime() const ABSL_LOCKS_EXCLUDED(mu_) {
-    absl::MutexLock lock(&mu_);
-    return create_time_;
-  }
+  absl::Time GetCreateTime() const { return create_time_; }
 
   // All transaction methods should be called inside GuardedCall.
   absl::Status GuardedCall(OpType op, const std::function<absl::Status()>& fn)
@@ -246,6 +248,8 @@ class Transaction {
   // instead of repeating the execution of that operation.
   void SetDmlRequestReplayStatus(const absl::Status& status);
 
+  void CloseLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   // Invalidates the backend transaction. This should only ever be invoked due
   // to non-recoverable errors.
   absl::Status Invalidate();
@@ -285,11 +289,14 @@ class Transaction {
   // Options for the transaction from the original rpc request.
   const spanner_api::TransactionOptions options_;
 
-  // Mutex to guard state below.
-  mutable absl::Mutex mu_;
-
   // True if this transaction has been invalidated.
-  bool closed_ ABSL_GUARDED_BY(mu_) = false;
+  std::atomic<bool> closed_ = false;
+
+  // create timestamp
+  const absl::Time create_time_;
+
+  // Mutex to guard state below. Held for the whole of a request.
+  mutable absl::Mutex mu_;
 
   // Previous outcome of the transaction.
   absl::Status status_ ABSL_GUARDED_BY(mu_);
@@ -302,9 +309,6 @@ class Transaction {
 
   // DML sequence request map.
   std::map<int64_t, RequestReplayState> dml_requests_ ABSL_GUARDED_BY(mu_);
-
-  // create timestamp
-  absl::Time create_time_ ABSL_GUARDED_BY(mu_);
 
   // Isolation level of the transaction.
   spanner_api::TransactionOptions::IsolationLevel isolation_level_;

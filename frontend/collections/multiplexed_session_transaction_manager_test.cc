@@ -17,6 +17,7 @@
 #include "frontend/collections/multiplexed_session_transaction_manager.h"
 
 #include <memory>
+#include <thread>  // NOLINT
 #include <utility>
 
 #include "googlesql/public/types/type_factory.h"
@@ -26,6 +27,7 @@
 #include "tests/common/proto_matchers.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "backend/actions/manager.h"
@@ -219,6 +221,56 @@ TEST_F(MultiplexedSessionTransactionManagerTest, ClearStaleTransactions) {
       mux_txn_manager.GetCurrentTransactionOnMultiplexedSession(kDatabaseUri,
                                                                 1);
   ASSERT_THAT(txn_from_manager, StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST_F(MultiplexedSessionTransactionManagerTest,
+       ClearingDoesNotWaitForRunningRequests) {
+  MultiplexedSessionTransactionManager mux_txn_manager(
+      /*old_transaction_staleness_duration=*/absl::ZeroDuration(),
+      /*staleness_check_duration=*/absl::ZeroDuration());
+  spanner_api::TransactionOptions options;
+  options.mutable_read_write();
+  auto busy_txn = std::make_shared<Transaction>(
+      CreateReadWriteTransaction(1), nullptr, options,
+      Transaction::Usage::kMultiUse);
+  auto idle_txn = std::make_shared<Transaction>(
+      CreateReadWriteTransaction(2), nullptr, options,
+      Transaction::Usage::kMultiUse);
+  GOOGLESQL_ASSERT_OK(
+      mux_txn_manager.AddToCurrentTransactions(busy_txn, kDatabaseUri, 1));
+  GOOGLESQL_ASSERT_OK(
+      mux_txn_manager.AddToCurrentTransactions(idle_txn, kDatabaseUri2, 2));
+
+  absl::Notification started, finish, dropped;
+  std::thread request([&] {
+    GOOGLESQL_EXPECT_OK(busy_txn->GuardedCall(Transaction::OpType::kSql, [&] {
+      started.Notify();
+      finish.WaitForNotification();
+      return absl::OkStatus();
+    }));
+  });
+  started.WaitForNotification();
+
+  // The transaction with a running request is old, but not abandoned.
+  mux_txn_manager.ClearOldTransactions();
+  EXPECT_TRUE(idle_txn->IsClosed());
+  EXPECT_FALSE(busy_txn->IsClosed());
+
+  // Dropping its database waits for it, without keeping others from the map.
+  std::thread drop([&] {
+    mux_txn_manager.ClearTransactionsForDatabase(kDatabaseUri);
+    dropped.Notify();
+  });
+  while (mux_txn_manager
+             .GetCurrentTransactionOnMultiplexedSession(kDatabaseUri, 1)
+             .ok()) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  EXPECT_FALSE(dropped.HasBeenNotified());
+  finish.Notify();
+  request.join();
+  drop.join();
+  EXPECT_TRUE(busy_txn->IsClosed());
 }
 
 TEST_F(MultiplexedSessionTransactionManagerTest, ClearClosedTransactions) {

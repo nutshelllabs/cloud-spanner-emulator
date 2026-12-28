@@ -218,7 +218,7 @@ cc_test(
         ":transaction",
         "//backend/access:write",
         "//backend/database",
-        "//backend/transaction:options",
+        "//backend/transaction:read_write_transaction",
         "//common:clock",
         "//common:config",
         "//tests/common:proto_matchers",

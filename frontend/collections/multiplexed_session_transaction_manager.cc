@@ -72,55 +72,58 @@ MultiplexedSessionTransactionManager::GetCurrentTransactionOnMultiplexedSession(
   return error::TransactionNotFound(txn_id);
 }
 
-void MultiplexedSessionTransactionManager::RemoveFromCurrentTransactionsLocked(
-    const std::string& database_uri, backend::TransactionID txn_id) {
-  auto it = current_transactions_.find(std::make_pair(database_uri, txn_id));
-  if (it == current_transactions_.end()) {
-    return;
-  }
-  it->second->Close();
-  current_transactions_.erase(it);
-}
-
-void MultiplexedSessionTransactionManager::ClearOldTransactionsLocked() {
-  std::vector<std::pair<std::string, backend::TransactionID>>
-      transactions_to_remove;
-  absl::Time now = absl::Now();
-  for (auto const& [key, txn] : current_transactions_) {
+std::vector<std::shared_ptr<Transaction>>
+MultiplexedSessionTransactionManager::TakeOldTransactionsLocked() {
+  std::vector<std::shared_ptr<Transaction>> old_transactions;
+  const absl::Time now = absl::Now();
+  for (auto it = current_transactions_.begin();
+       it != current_transactions_.end();) {
+    const std::shared_ptr<Transaction>& txn = it->second;
     if (txn->IsClosed() ||
-        (now - txn->GetCreateTime() > old_transaction_staleness_duration_)) {
-      transactions_to_remove.push_back(key);
+        (now - txn->GetCreateTime() > old_transaction_staleness_duration_ &&
+         txn->TryClose())) {
+      old_transactions.push_back(std::move(it->second));
+      it = current_transactions_.erase(it);
+    } else {
+      ++it;
     }
   }
-  for (auto const& key : transactions_to_remove) {
-    RemoveFromCurrentTransactionsLocked(key.first, key.second);
-  }
+  return old_transactions;
 }
 
 void MultiplexedSessionTransactionManager::ClearTransactionsForDatabase(
     const std::string& database_uri) {
-  absl::MutexLock lock(mu_);
-  std::vector<std::pair<std::string, backend::TransactionID>>
-      transactions_to_remove;
-  for (auto const& [key, txn] : current_transactions_) {
-    if (key.first == database_uri) {
-      transactions_to_remove.push_back(key);
+  std::vector<std::shared_ptr<Transaction>> transactions;
+  {
+    absl::MutexLock lock(mu_);
+    for (auto it = current_transactions_.begin();
+         it != current_transactions_.end();) {
+      if (it->first.first == database_uri) {
+        transactions.push_back(std::move(it->second));
+        it = current_transactions_.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
-  for (auto const& key : transactions_to_remove) {
-    RemoveFromCurrentTransactionsLocked(key.first, key.second);
+  // Waits for running requests, so the lock that all databases share must not
+  // be held here.
+  for (const std::shared_ptr<Transaction>& txn : transactions) {
+    txn->Close();
   }
 }
 
 void MultiplexedSessionTransactionManager::ClearOldTransactions() {
+  std::vector<std::shared_ptr<Transaction>> old_transactions;
   absl::MutexLock lock(mu_);
-  ClearOldTransactionsLocked();
+  old_transactions = TakeOldTransactionsLocked();
 }
 
 void MultiplexedSessionTransactionManager::MaybeClearOldTransactions() {
+  std::vector<std::shared_ptr<Transaction>> old_transactions;
   absl::MutexLock lock(mu_);
   if (absl::Now() - last_clear_time_ > staleness_check_duration_) {
-    ClearOldTransactionsLocked();
+    old_transactions = TakeOldTransactionsLocked();
     last_clear_time_ = absl::Now();
   }
 }

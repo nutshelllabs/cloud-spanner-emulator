@@ -102,7 +102,7 @@ absl::Status Session::ToProto(spanner_api::Session* session,
   GOOGLESQL_ASSIGN_OR_RETURN(*session->mutable_create_time(),
                    TimestampToProto(create_time_));
   GOOGLESQL_ASSIGN_OR_RETURN(*session->mutable_approximate_last_use_time(),
-                   TimestampToProto(approximate_last_use_time_));
+                   TimestampToProto(approximate_last_use_time()));
   session->set_multiplexed(multiplexed_);
   return absl::OkStatus();
 }

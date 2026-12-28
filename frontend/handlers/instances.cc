@@ -223,6 +223,8 @@ absl::Status DeleteInstance(RequestContext* ctx,
       std::vector<std::shared_ptr<Database>> databases,
       ctx->env()->database_manager()->ListDatabases(request->name()));
   for (const auto& database : databases) {
+    GOOGLESQL_RETURN_IF_ERROR(ctx->env()->database_manager()->DeleteDatabase(
+        database->database_uri()));
     GOOGLESQL_ASSIGN_OR_RETURN(
         std::vector<std::shared_ptr<Session>> sessions,
         ctx->env()->session_manager()->ListSessions(
@@ -231,10 +233,10 @@ absl::Status DeleteInstance(RequestContext* ctx,
       GOOGLESQL_RETURN_IF_ERROR(ctx->env()->session_manager()->DeleteSession(
           session->session_uri(), /*delete_multiplex_sessions=*/true));
     }
-    GOOGLESQL_RETURN_IF_ERROR(ctx->env()->database_manager()->DeleteDatabase(
-        database->database_uri()));
     GOOGLESQL_RETURN_IF_ERROR(ctx->env()->operation_manager()->DeleteOperations(
         database->database_uri()));
+    ctx->env()->mux_txn_manager()->ClearTransactionsForDatabase(
+        database->database_uri());
   }
 
   // Clean up instance partitions associated with the instance.

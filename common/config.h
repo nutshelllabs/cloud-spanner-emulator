@@ -65,9 +65,9 @@ int abort_current_transaction_probability();
 
 void set_abort_current_transaction_probability(int probability);
 
-// Other transactions can take the locks of a read-write transaction that has had
-// no request for this long, whatever the probability above is. Cloud Spanner
-// does the same.
+// Other transactions can take the locks of a read-write transaction that has
+// had no request for this long, whatever the probability above is. Cloud
+// Spanner does the same.
 absl::Duration idle_transaction_timeout();
 
 void set_idle_transaction_timeout(absl::Duration timeout);

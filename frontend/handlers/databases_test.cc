@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <string>
+#include <thread>  // NOLINT
 #include <vector>
 
 #include "google/longrunning/operations.pb.h"
@@ -32,6 +33,9 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "backend/database/database.h"
 #include "backend/schema/catalog/sequence.h"
 #include "backend/schema/printer/print_ddl.h"
@@ -510,6 +514,67 @@ TEST_F(DatabaseApiTest, DropDatabaseWithOpenMultiplexedTransaction) {
                   StatusIs(absl::StatusCode::kNotFound));
     }
   }
+}
+
+// Dropping a database waits for its running queries. Requests to other
+// databases must not wait with it.
+TEST_F(DatabaseApiTest, DropDatabaseDoesNotBlockOtherDatabases) {
+  auto database_uri = [this](const std::string& name) {
+    return MakeDatabaseUri(test_instance_uri_, name);
+  };
+  std::vector<std::string> sessions;
+  for (const std::string name : {"slow-db", "busy-db", "other-db"}) {
+    GOOGLESQL_ASSERT_OK(CreateDatabase(test_instance_uri_, name));
+    GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+        std::string session,
+        CreateTestSession(/*multiplexed=*/true, database_uri(name)));
+    sessions.push_back(session);
+  }
+
+  absl::Notification query_done;
+  std::vector<std::thread> threads;
+  threads.emplace_back([&] {
+    spanner_api::ExecuteSqlRequest request;
+    request.set_session(sessions[0]);
+    request.mutable_transaction()->mutable_begin()->mutable_read_only();
+    request.set_sql(
+        "SELECT COUNT(*) FROM UNNEST(GENERATE_ARRAY(1, 3000)) a, "
+        "UNNEST(GENERATE_ARRAY(1, 3000)) b WHERE MOD(a * b, 7) = 1");
+    spanner_api::ResultSet response;
+    GOOGLESQL_EXPECT_OK(ExecuteSql(request, &response));
+    query_done.Notify();
+  });
+  absl::SleepFor(absl::Milliseconds(300));
+  threads.emplace_back(
+      [&] { GOOGLESQL_EXPECT_OK(DropDatabase(database_uri("slow-db"))); });
+  absl::SleepFor(absl::Milliseconds(300));
+
+  // Two requests on one session: the first used to wait for the drop, the
+  // second for the first, and then every request for the second.
+  for (int i = 0; i < 2; ++i) {
+    threads.emplace_back([&] {
+      spanner_api::BeginTransactionRequest request;
+      request.set_session(sessions[1]);
+      request.mutable_options()->mutable_read_only();
+      spanner_api::Transaction response;
+      GOOGLESQL_EXPECT_OK(BeginTransaction(request, &response));
+      EXPECT_FALSE(query_done.HasBeenNotified());
+    });
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+  spanner_api::ExecuteSqlRequest request;
+  request.set_session(sessions[2]);
+  request.set_sql("SELECT 1");
+  spanner_api::ResultSet response;
+  GOOGLESQL_EXPECT_OK(ExecuteSql(request, &response));
+  EXPECT_FALSE(query_done.HasBeenNotified());
+
+  // The name is free at once.
+  GOOGLESQL_EXPECT_OK(CreateDatabase(test_instance_uri_, "slow-db"));
+  EXPECT_FALSE(query_done.HasBeenNotified());
+  for (std::thread& thread : threads) thread.join();
+  database_api::Database database;
+  GOOGLESQL_EXPECT_OK(GetDatabase(database_uri("slow-db"), &database));
 }
 
 TEST_F(DatabaseApiTest, DropDatabaseInvalidInstance) {

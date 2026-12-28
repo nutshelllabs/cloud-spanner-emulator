@@ -138,6 +138,19 @@ Transaction::Transaction(
 
 void Transaction::Close() {
   absl::MutexLock lock(mu_);
+  CloseLocked();
+}
+
+bool Transaction::TryClose() {
+  if (!mu_.try_lock()) {
+    return false;
+  }
+  CloseLocked();
+  mu_.unlock();
+  return true;
+}
+
+void Transaction::CloseLocked() {
   closed_ = true;
   if (type_ == kReadWrite || type_ == kPartitionedDml) {
     read_write()->Rollback().IgnoreError();
@@ -156,11 +169,6 @@ absl::StatusOr<spanner_api::Transaction> Transaction::ToProto() {
                      TimestampToProto(read_timestamp));
   }
   return txn;
-}
-
-bool Transaction::IsClosed() const {
-  absl::MutexLock lock(mu_);
-  return closed_;
 }
 
 bool Transaction::HasState(

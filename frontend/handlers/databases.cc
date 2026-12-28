@@ -259,9 +259,14 @@ absl::Status DropDatabase(RequestContext* ctx,
   GOOGLESQL_ASSIGN_OR_RETURN(std::shared_ptr<Instance> instance,
                    GetInstance(ctx, MakeInstanceUri(project_id, instance_id)));
 
-  // Clean up resources associated with the database.
+  // Remove the database first, so that no new session or transaction can use
+  // it. The reference keeps it alive until its resources are gone.
   auto maybe_database =
       ctx->env()->database_manager()->GetDatabase(request->database());
+  GOOGLESQL_RETURN_IF_ERROR(
+      ctx->env()->database_manager()->DeleteDatabase(request->database()));
+
+  // Clean up resources associated with the database.
   if (maybe_database.ok()) {
     GOOGLESQL_ASSIGN_OR_RETURN(
         std::vector<std::shared_ptr<Session>> sessions,
@@ -273,19 +278,17 @@ absl::Status DropDatabase(RequestContext* ctx,
     }
   }
 
-  // Multiplexed transactions live outside sessions. Close and forget the
-  // database's before it goes away.
-  ctx->env()->mux_txn_manager()->ClearTransactionsForDatabase(
-      request->database());
-
-  // Clean up the database.
-  GOOGLESQL_RETURN_IF_ERROR(
-      ctx->env()->database_manager()->DeleteDatabase(request->database()));
-
   // Clean up the operations that tracked the creation and schema updates of
   // the database, otherwise they would be retained for the lifetime of the
   // emulator.
-  return ctx->env()->operation_manager()->DeleteOperations(request->database());
+  GOOGLESQL_RETURN_IF_ERROR(
+      ctx->env()->operation_manager()->DeleteOperations(request->database()));
+
+  // Multiplexed transactions live outside sessions. Close and forget the
+  // database's. This comes last, because it waits for running requests.
+  ctx->env()->mux_txn_manager()->ClearTransactionsForDatabase(
+      request->database());
+  return absl::OkStatus();
 }
 REGISTER_GRPC_HANDLER(DatabaseAdmin, DropDatabase);
 

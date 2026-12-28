@@ -90,15 +90,16 @@ class Session {
   const bool multiplexed() const { return multiplexed_; }
 
   // Return the time this session was last used.
-  absl::Time approximate_last_use_time() const ABSL_LOCKS_EXCLUDED(mu_) {
-    absl::MutexLock lock(&mu_);
+  absl::Time approximate_last_use_time() const
+      ABSL_LOCKS_EXCLUDED(last_use_mu_) {
+    absl::MutexLock lock(&last_use_mu_);
     return approximate_last_use_time_;
   }
 
   // Sets the time this session was last used.
   void set_approximate_last_use_time(absl::Time approximate_last_use_time)
-      ABSL_LOCKS_EXCLUDED(mu_) {
-    absl::MutexLock lock(&mu_);
+      ABSL_LOCKS_EXCLUDED(last_use_mu_) {
+    absl::MutexLock lock(&last_use_mu_);
     approximate_last_use_time_ = approximate_last_use_time;
   }
 
@@ -160,11 +161,13 @@ class Session {
   // The database to which this session is attached.
   std::shared_ptr<Database> database_;
 
+  // The last time this session was used. The session manager reads it under its
+  // own lock, so it must never wait for a request that holds `mu_`.
+  mutable absl::Mutex last_use_mu_;
+  absl::Time approximate_last_use_time_ ABSL_GUARDED_BY(last_use_mu_);
+
   // Mutex to guard the state below.
   mutable absl::Mutex mu_;
-
-  // The last time this session was used.
-  absl::Time approximate_last_use_time_ ABSL_GUARDED_BY(mu_);
 
   // Map of transactions that have been pre-created in this session.
   std::map<backend::TransactionID, std::shared_ptr<Transaction>>

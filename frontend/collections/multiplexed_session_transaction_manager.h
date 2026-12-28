@@ -95,12 +95,11 @@ class MultiplexedSessionTransactionManager {
   absl::Duration old_transaction_staleness_duration_;
   absl::Duration staleness_check_duration_;
 
-  // Evict a transaction from the current transactions map.
-  void RemoveFromCurrentTransactionsLocked(const std::string& database_uri,
-                                           backend::TransactionID txn_id)
-      ABSL_SHARED_LOCKS_REQUIRED(mu_);
-
-  void ClearOldTransactionsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Closes and removes old transactions, except those with a running request.
+  // The caller must release `mu_` before it destroys the result, which can hold
+  // the last reference to a database.
+  std::vector<std::shared_ptr<Transaction>> TakeOldTransactionsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 };
 }  // namespace frontend
 }  // namespace emulator
