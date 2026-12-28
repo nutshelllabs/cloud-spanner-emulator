@@ -579,14 +579,20 @@ QueryableTable::CreateEvaluatorTableIterator(
   std::vector<AccessPath> paths;
   paths.push_back({.leading_columns = leading_columns(
                        wrapped_table_->primary_key(), /*of_index=*/false)});
-  // Rows found in an index are read by the primary key values it holds.
-  const bool is_found_by_key = absl::c_none_of(
-      wrapped_table_->primary_key(), [](const KeyColumn* key_column) {
-        return key_column->column()->has_changed_type();
-      });
   for (const Index* index : wrapped_table_->indexes()) {
-    if (!is_found_by_key || index->is_search_index() ||
-        index->is_vector_index() || index->has_lost_null_filter()) {
+    if (index->is_search_index() || index->is_vector_index() ||
+        index->has_lost_null_filter()) {
+      continue;
+    }
+    // A change of type leaves old values in the keys. They do not compare with
+    // new ones, so entries can be lost. These keys end with the primary key of
+    // this table, by which the rows found in the index are read.
+    if (absl::c_any_of(index->index_data_table()->primary_key(),
+                       [](const KeyColumn* key_column) {
+                         return key_column->column()
+                             ->source_column()
+                             ->has_changed_type();
+                       })) {
       continue;
     }
     std::vector<const Column*> null_filtered;

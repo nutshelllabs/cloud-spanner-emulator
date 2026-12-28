@@ -400,6 +400,23 @@ TEST_F(FilterPushdownTest, RowsAreFoundAfterAKeyColumnChangesType) {
   }
 }
 
+TEST_F(FilterPushdownTest, AnIndexOnARetypedColumnIsNotUsed) {
+  GOOGLESQL_ASSERT_OK(UpdateSchema(
+      {"CREATE TABLE Retyped (Id INT64 NOT NULL, Kind STRING(10), "
+       "S STRING(10)) PRIMARY KEY (Id)",
+       "CREATE INDEX RetypedByKind ON Retyped(Kind, S)"}));
+  GOOGLESQL_ASSERT_OK(CommitDml({"INSERT INTO Retyped (Id, Kind, S) "
+                                 "VALUES (1, 'k', 'x'), (2, 'k', 'y')"}));
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"ALTER TABLE Retyped ALTER COLUMN S BYTES(10)"}));
+  GOOGLESQL_ASSERT_OK(CommitDml(
+      {"INSERT INTO Retyped (Id, Kind, S) VALUES (3, 'k', b'z')"}));
+
+  EXPECT_EQ(ExpectSameRows("SELECT Id FROM Retyped WHERE Kind = 'k'",
+                           [this](const std::string& q) { return Query(q); }),
+            3);
+}
+
 TEST_F(FilterPushdownTest, AnIndexThatLostItsNullFilterIsNotUsed) {
   GOOGLESQL_ASSERT_OK(UpdateSchema(
       {"CREATE TABLE Sparse (Id INT64 NOT NULL, X INT64, Y INT64) "
