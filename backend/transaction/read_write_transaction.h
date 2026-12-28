@@ -105,6 +105,11 @@ class ReadWriteTransaction : public RowReader, public RowWriter {
 
   absl::Status Invalidate() ABSL_LOCKS_EXCLUDED(mu_);
 
+  // Mark the start and the end of a client request, which can make many calls
+  // and compute between them. See LockHandle.
+  void MarkBusy() { lock_handle_->MarkBusy(); }
+  void MarkIdle() { lock_handle_->MarkIdle(); }
+
   // Applies the GuardedCall() state checks before a query is executed in this
   // transaction. The query itself cannot run inside GuardedCall().
   absl::Status PrepareForQuery() ABSL_LOCKS_EXCLUDED(mu_);

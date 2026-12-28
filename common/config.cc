@@ -20,6 +20,7 @@
 #include <string>
 
 #include "absl/flags/flag.h"
+#include "absl/time/time.h"
 
 ABSL_FLAG(std::string, host_port, "localhost:10007",
           "Emulator host IP and port that serves Cloud Spanner gRPC requests.");
@@ -58,6 +59,11 @@ ABSL_FLAG(
     "to the current transaction. A value of zero means that the emulator will "
     "never abort the current transaction.");
 
+ABSL_FLAG(absl::Duration, idle_transaction_timeout, absl::Seconds(10),
+          "Other transactions can take the locks of a read-write transaction "
+          "that has had no request for this long, whatever "
+          "abort_current_transaction_probability says.");
+
 ABSL_FLAG(int64_t, max_intermediate_byte_size, int64_t{4} << 30,
           "Upper bound on the bytes a single query may hold in intermediate "
           "results such as join, sort and WITH materializations. The "
@@ -91,6 +97,14 @@ int abort_current_transaction_probability() {
 
 void set_abort_current_transaction_probability(int probability) {
   absl::SetFlag(&FLAGS_abort_current_transaction_probability, probability);
+}
+
+absl::Duration idle_transaction_timeout() {
+  return absl::GetFlag(FLAGS_idle_transaction_timeout);
+}
+
+void set_idle_transaction_timeout(absl::Duration timeout) {
+  absl::SetFlag(&FLAGS_idle_transaction_timeout, timeout);
 }
 
 int64_t max_intermediate_byte_size() {

@@ -107,6 +107,7 @@ cc_library(
     hdrs = ["config.h"],
     deps = [
         "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/time",
     ],
 )
 

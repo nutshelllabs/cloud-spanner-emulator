@@ -21,6 +21,7 @@
 #include <string>
 
 #include "absl/flags/declare.h"
+#include "absl/time/time.h"
 
 ABSL_DECLARE_FLAG(bool, disable_query_key_filter_pushdown);
 
@@ -63,6 +64,13 @@ bool disable_query_key_filter_pushdown();
 int abort_current_transaction_probability();
 
 void set_abort_current_transaction_probability(int probability);
+
+// Other transactions can take the locks of a read-write transaction that has had
+// no request for this long, whatever the probability above is. Cloud Spanner
+// does the same.
+absl::Duration idle_transaction_timeout();
+
+void set_idle_transaction_timeout(absl::Duration timeout);
 
 // Upper bound on the bytes a single query may hold in intermediate results.
 int64_t max_intermediate_byte_size();

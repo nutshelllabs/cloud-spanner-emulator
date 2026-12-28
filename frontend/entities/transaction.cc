@@ -26,6 +26,7 @@
 
 #include "google/spanner/v1/spanner.pb.h"
 #include "googlesql/public/value.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -304,7 +305,7 @@ absl::Status Transaction::Commit() {
 
 absl::Status Transaction::Invalidate() {
   mu_.AssertHeld();
-  if (type_ == kReadWrite) {
+  if (type_ != kReadOnly) {
     return read_write()->Invalidate();
   }
   return error::Internal("Read only transaction cannot be invalidated.");
@@ -428,6 +429,15 @@ Transaction::DMLErrorHandlingMode Transaction::DMLErrorType() const {
 absl::Status Transaction::GuardedCall(OpType op,
                                       const std::function<absl::Status()>& fn) {
   absl::MutexLock lock(mu_);
+
+  if (type_ != kReadOnly) {
+    read_write()->MarkBusy();
+  }
+  absl::Cleanup mark_idle = [this] {
+    if (type_ != kReadOnly) {
+      read_write()->MarkIdle();
+    }
+  };
 
   // Cannot reuse a transaction that previously encountered an error.
   // Replay the last error status for the given transaction. Status will not be

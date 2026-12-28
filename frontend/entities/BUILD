@@ -194,6 +194,7 @@ cc_library(
         "//frontend/converters:time",
         "//frontend/converters:types",
         "//frontend/converters:values",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/synchronization",
@@ -206,5 +207,28 @@ cc_library(
         "@com_google_googlesql//googlesql/base:time_proto_util",
         "@com_google_googlesql//googlesql/public:value",
         "@com_google_protobuf//:cc_wkt_protos",
+    ],
+)
+
+cc_test(
+    name = "transaction_test",
+    srcs = ["transaction_test.cc"],
+    deps = [
+        ":database",
+        ":transaction",
+        "//backend/access:write",
+        "//backend/database",
+        "//backend/transaction:options",
+        "//common:clock",
+        "//common:config",
+        "//tests/common:proto_matchers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googleapis//google/spanner/v1:spanner_cc_grpc",
+        "@com_google_googlesql//googlesql/base/testing:status_matchers",
+        "@com_google_googlesql//googlesql/public:value",
+        "@com_google_googletest//:gtest_main",
     ],
 )

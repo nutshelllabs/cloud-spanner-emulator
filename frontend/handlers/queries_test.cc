@@ -33,6 +33,8 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "backend/datamodel/types.h"
 #include "common/config.h"
 #include "common/errors.h"
@@ -1506,6 +1508,63 @@ TEST_P(QueryApiTest, TransactionAbortedInsideABatchCannotCommit) {
   EXPECT_THAT(CommitTransaction(session, transaction),
               StatusIs(absl::StatusCode::kAborted));
   EXPECT_THAT(CountRows("target"), IsOkAndHolds("0"));
+}
+
+// A client that gives up during its first statement never learns the
+// transaction ID, so it cannot roll back.
+TEST_P(QueryApiTest, LocksOfAnAbandonedTransactionCanBeTaken) {
+  auto restore_probability = NeverAbortLockHolders();
+  const absl::Duration timeout = config::idle_transaction_timeout();
+  absl::Cleanup restore_timeout = [timeout] {
+    config::set_idle_transaction_timeout(timeout);
+  };
+  std::string abandoned;
+  GOOGLESQL_ASSERT_OK(ExecuteInTransaction(
+      GetSessionUri(GetSessionType() == SessionType::kMultiplexedSession),
+      &abandoned, "UPDATE test_table SET string_col = 'a' WHERE true"));
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(std::string other_session,
+                                 CreateTestSession(/*multiplexed=*/false));
+  const std::string update =
+      "UPDATE test_table SET string_col = 'b' WHERE true";
+  std::string refused;
+  EXPECT_THAT(ExecuteInTransaction(other_session, &refused, update),
+              StatusIs(absl::StatusCode::kAborted));
+
+  config::set_idle_transaction_timeout(absl::Milliseconds(10));
+  absl::SleepFor(absl::Milliseconds(50));
+  std::string accepted;
+  GOOGLESQL_ASSERT_OK(ExecuteInTransaction(other_session, &accepted, update));
+  GOOGLESQL_EXPECT_OK(CommitTransaction(other_session, accepted));
+}
+
+TEST_P(QueryApiTest, AFailedPartitionedUpdateReleasesItsLocks) {
+  auto restore_probability = NeverAbortLockHolders();
+  const std::string session =
+      GetSessionUri(GetSessionType() == SessionType::kMultiplexedSession);
+  spanner_api::BeginTransactionRequest begin;
+  begin.set_session(session);
+  begin.mutable_options()->mutable_partitioned_dml();
+  spanner_api::Transaction partitioned;
+  GOOGLESQL_ASSERT_OK(BeginTransaction(begin, &partitioned));
+
+  spanner_api::ExecuteSqlRequest request;
+  request.set_session(session);
+  request.mutable_transaction()->set_id(partitioned.id());
+  request.set_seqno(++seqno_);
+  request.set_sql(
+      "UPDATE test_table SET string_col = CAST(DIV(1, int64_col - 1) AS STRING)"
+      " WHERE true");
+  std::vector<spanner_api::PartialResultSet> response;
+  EXPECT_THAT(ExecuteStreamingSql(request, &response),
+              StatusIs(absl::StatusCode::kOutOfRange));
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(std::string other_session,
+                                 CreateTestSession(/*multiplexed=*/false));
+  std::string transaction;
+  GOOGLESQL_EXPECT_OK(ExecuteInTransaction(
+      other_session, &transaction,
+      "UPDATE test_table SET string_col = 'b' WHERE true"));
 }
 
 }  // namespace

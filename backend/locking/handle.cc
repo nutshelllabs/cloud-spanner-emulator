@@ -21,7 +21,10 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "backend/locking/manager.h"
+#include "common/config.h"
 #include "common/errors.h"
 
 namespace google {
@@ -89,6 +92,21 @@ absl::Status LockHandle::TryAbortTransaction(const absl::Status& status) {
 void LockHandle::Reset() {
   absl::MutexLock lock(mu_);
   status_ = absl::OkStatus();
+}
+
+void LockHandle::MarkBusy() {
+  absl::MutexLock lock(mu_);
+  idle_since_ = absl::InfiniteFuture();
+}
+
+void LockHandle::MarkIdle() {
+  absl::MutexLock lock(mu_);
+  idle_since_ = absl::Now();
+}
+
+bool LockHandle::IsIdle() {
+  absl::MutexLock lock(mu_);
+  return absl::Now() - idle_since_ > config::idle_transaction_timeout();
 }
 
 absl::StatusOr<absl::Time> LockHandle::ReserveCommitTimestamp() {

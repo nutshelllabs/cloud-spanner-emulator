@@ -68,8 +68,9 @@ void LockManager::ReleaseLocksForHandleLocked(LockHandle* handle) {
 bool LockManager::TryAbortHolderLocked(LockHandle* holder,
                                        LockHandle* requester) {
   absl::BitGen gen;
-  if (absl::uniform_int_distribution<int>(1, 100)(gen) >
-      config::abort_current_transaction_probability()) {
+  if (!holder->IsIdle() &&
+      absl::uniform_int_distribution<int>(1, 100)(gen) >
+          config::abort_current_transaction_probability()) {
     return false;
   }
   auto could_be_aborted = holder->TryAbortTransaction(

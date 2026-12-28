@@ -106,6 +106,11 @@ class LockHandle {
   // commits.
   void WaitForSafeRead(absl::Time read_time);
 
+  // Marks the start and the end of a client request on this transaction. A
+  // transaction that is never marked does not count as idle.
+  void MarkBusy() ABSL_LOCKS_EXCLUDED(mu_);
+  void MarkIdle() ABSL_LOCKS_EXCLUDED(mu_);
+
  private:
   // Only the LockManager is allowed to create and destroy LockHandles.
   friend class LockManager;
@@ -124,6 +129,10 @@ class LockHandle {
 
   // Resets the state of this handle.
   void Reset() ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Returns true if the client has sent no request for a while, so that others
+  // can take the locks.
+  bool IsIdle() ABSL_LOCKS_EXCLUDED(mu_);
 
   // The LockManager which this LockHandle interacts with.
   LockManager* const manager_;
@@ -146,6 +155,9 @@ class LockHandle {
 
   // The status of the lock handle requests.
   absl::Status status_ ABSL_GUARDED_BY(mu_);
+
+  // When the last client request ended.
+  absl::Time idle_since_ ABSL_GUARDED_BY(mu_) = absl::InfiniteFuture();
 };
 
 }  // namespace backend
