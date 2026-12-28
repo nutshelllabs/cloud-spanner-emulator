@@ -663,7 +663,7 @@ index 83d466fe..6da98276 100644
    return size;
  }
 diff --git a/googlesql/reference_impl/value_expr.cc b/googlesql/reference_impl/value_expr.cc
-index 5c6602be..fdb00419 100644
+index 5c6602be..a5d42f19 100644
 --- a/googlesql/reference_impl/value_expr.cc
 +++ b/googlesql/reference_impl/value_expr.cc
 @@ -2860,12 +2860,9 @@ absl::Status DMLValueExpr::EvalGeneratedColumnsByTopologicalOrder(
@@ -756,3 +756,18 @@ index 5c6602be..fdb00419 100644
  
    for (const std::unique_ptr<TupleData>& tuple : tuples) {
      // It is expensive to call this for every row, but this code is only used
+@@ -4831,10 +4869,13 @@ absl::StatusOr<int64_t> DMLInsertValueExpr::InsertRows(
+   }
+ 
+   if (!rows_ignored_indexes.empty()) {
++    // The other insert modes add earlier rows, in the order of the later ones.
++    absl::c_sort(rows_ignored_indexes);
+     for (int64_t i = rows_ignored_indexes.size() - 1; i >= 0; --i) {
+       // Needs to skip these rows in the dml returning output.
+       if (stmt()->returning() != nullptr) {
+-        dml_returning_rows.erase(dml_returning_rows.begin() + i);
++        dml_returning_rows.erase(dml_returning_rows.begin() +
++                                 rows_ignored_indexes[i]);
+       }
+       // Erase the rows that were not inserted because they already exist.
+       if (stmt()->insert_mode() == ResolvedInsertStmt::OR_IGNORE &&

@@ -417,6 +417,20 @@ TEST_F(FilterPushdownTest, AnIndexOnARetypedColumnIsNotUsed) {
             3);
 }
 
+TEST_F(FilterPushdownTest, InsertOrIgnoreReturnsTheInsertedRows) {
+  GOOGLESQL_ASSERT_OK(
+      UpdateSchema({"CREATE TABLE Notes (Id INT64 NOT NULL, S STRING(MAX)) "
+                    "PRIMARY KEY (Id)"}));
+  GOOGLESQL_ASSERT_OK(CommitDml({"INSERT INTO Notes (Id, S) VALUES (2, 'old')"}));
+  std::vector<ValueRow> returned;
+  GOOGLESQL_ASSERT_OK(CommitDmlReturning(
+      {SqlStatement("INSERT OR IGNORE INTO Notes (Id, S) VALUES (1, 'new'), "
+                    "(2, 'x'), (3, 'a'), (3, 'b') THEN RETURN Id, S")},
+      returned));
+  EXPECT_THAT(absl::StatusOr<std::vector<ValueRow>>(returned),
+              IsOkAndHoldsUnorderedRows({{1, "new"}, {3, "a"}}));
+}
+
 TEST_F(FilterPushdownTest, AnIndexThatLostItsNullFilterIsNotUsed) {
   GOOGLESQL_ASSERT_OK(UpdateSchema(
       {"CREATE TABLE Sparse (Id INT64 NOT NULL, X INT64, Y INT64) "
